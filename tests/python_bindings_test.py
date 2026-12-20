@@ -6,6 +6,7 @@ Test suite for fastest_ot Python bindings
 import numpy as np
 
 import _fastest_ot
+from fastest_ot import DenseNetworkSimplex, ProblemType
 
 
 def dense_test_flow(solver, expected_shape):
@@ -171,6 +172,74 @@ def test_larger_problem():
     print("✓ test_larger_problem PASSED (10x12 problem solved)")
 
 
+def test_lazy_coordinate_metrics_match_eager():
+    # Given a rectangular problem and independently computed cost matrices
+    sources = np.array([2.0, 1.0])
+    targets = np.array([-1.0, -1.0, -1.0])
+    src_coords = np.array([[0.0, 0.0], [3.0, 4.0]])
+    tgt_coords = np.array([[0.0, 1.0], [2.0, 3.0], [4.0, 6.0]])
+    delta = src_coords[:, None, :] - tgt_coords[None, :, :]
+    squared = np.square(delta).sum(axis=2)
+    costs_by_metric = {
+        "euclidean": np.sqrt(squared),
+        "squared_euclidean": squared,
+        "l1": np.abs(delta).sum(axis=2),
+    }
+
+    # When solving each metric with both cost input paths
+    for metric, costs in costs_by_metric.items():
+        eager = DenseNetworkSimplex(sources, targets, costs)
+        lazy = DenseNetworkSimplex(
+            sources, targets, src_coords, tgt_coords, metric=metric
+        )
+        assert eager.run() == lazy.run() == ProblemType.OPTIMAL.value
+
+        # Then the lazy result matches the eager objective and satisfies the marginals
+        np.testing.assert_allclose(lazy.objective_value(), eager.objective_value())
+        flows = dense_test_flow(lazy, (2, 3))
+        np.testing.assert_allclose(flows.sum(axis=1), sources)
+        np.testing.assert_allclose(flows.sum(axis=0), -targets)
+        assert_optimal(lazy, flows, costs)
+
+
+def test_lazy_coordinates_default_and_lifetime():
+    # Given two points a Euclidean distance of five apart
+    supply = np.ones(1)
+    src_coords = np.array([[0.0, 0.0]])
+    tgt_coords = np.array([[3.0, 4.0]])
+    src_coords.setflags(write=False)
+
+    # When constructing with the default metric and editing the original target
+    solver = DenseNetworkSimplex(supply, -supply, src_coords, tgt_coords)
+    tgt_coords.fill(0)
+    status = solver.run()
+
+    # Then the solver uses its own copy of the original coordinates
+    assert status == ProblemType.OPTIMAL.value
+    np.testing.assert_allclose(solver.objective_value(), 5.0)
+
+
+def test_lazy_coordinates_reject_invalid_inputs():
+    # Given one unit of mass and a valid one-point coordinate array
+    supply = np.ones(1)
+    points = np.zeros((1, 2))
+
+    # When constructing with invalid coordinate arrays or a metric name
+    # Then construction raises ValueError
+    with np.testing.assert_raises_regex(ValueError, "coordinate row counts"):
+        DenseNetworkSimplex(supply, -supply, np.zeros((2, 2)), points)
+    with np.testing.assert_raises_regex(ValueError, "coordinate row counts"):
+        DenseNetworkSimplex(supply, -supply, points, np.zeros((2, 2)))
+    with np.testing.assert_raises_regex(ValueError, "dimensions must match"):
+        DenseNetworkSimplex(supply, -supply, points, np.zeros((1, 3)))
+    with np.testing.assert_raises_regex(ValueError, "dimensions must match"):
+        DenseNetworkSimplex(supply, -supply, points[:, :0], points[:, :0])
+    with np.testing.assert_raises_regex(ValueError, "coordinates must be finite"):
+        DenseNetworkSimplex(supply, -supply, points, np.full((1, 2), np.nan))
+    with np.testing.assert_raises_regex(ValueError, "metric must be"):
+        DenseNetworkSimplex(supply, -supply, points, points, metric="cosine")
+
+
 def test_enum_values():
     """Test that ProblemType enum is accessible"""
     print(f"ProblemType.INFEASIBLE = {_fastest_ot.ProblemType.INFEASIBLE}")
@@ -200,6 +269,9 @@ if __name__ == '__main__':
     
     test_unbalanced_rejection()
     test_invalid_dimensions()
+    test_lazy_coordinate_metrics_match_eager()
+    test_lazy_coordinates_default_and_lifetime()
+    test_lazy_coordinates_reject_invalid_inputs()
     print()
     
     print("\n✅ All tests passed!")

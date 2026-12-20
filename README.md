@@ -191,6 +191,29 @@ print(f"Optimal cost: {objective}")
 print(f"Flow matrix:\n{flows}")
 ```
 
+#### Lazy solve with Euclidean costs
+
+Pass point coordinates to compute costs on demand. This example transports one
+unit of mass from `(0, 0)` to `(3, 4)`.
+
+```python
+import numpy as np
+from fastest_ot import DenseNetworkSimplex
+
+solver = DenseNetworkSimplex(
+    sources=np.array([1.0]),
+    targets=np.array([-1.0]),
+    source_coords=np.array([[0.0, 0.0]]),
+    target_coords=np.array([[3.0, 4.0]]),
+    metric="euclidean",
+)
+solver.run()
+print(solver.objective_value())  # 5.0
+```
+
+The supported metrics are `"euclidean"` (the default), `"squared_euclidean"`,
+and `"l1"`.
+
 #### Custom native cost functions
 
 `NativeCostKernel` accepts batched row-slice callbacks compiled with C/C++,
@@ -213,6 +236,12 @@ Create a solver instance. The lengths of `sources` and `targets` determine the p
 - `targets` is a one-dimensional NumPy array of nonpositive demands.
 - `costs` is a C-contiguous NumPy matrix of shape `(len(sources), len(targets))`.
 
+**`DenseNetworkSimplex(sources, targets, source_coords, target_coords, metric="euclidean")`**
+
+Create a lazy solver with a built-in metric. Pass finite coordinate arrays of
+shape `(len(sources), d)` and `(len(targets), d)` for the same positive dimension
+count `d`. The solver copies the coordinates into its internal layout.
+
 **Methods:**
 
 - `run(max_iters=0)` → int: Run the solver. Returns a `ProblemType` status.
@@ -234,7 +263,7 @@ Create a solver instance. The lengths of `sources` and `targets` determine the p
 
 - **Supply/Demand Balance**: Only balanced problems are supported. Total supply must equal total demand. With negative target demands, `sources.sum() + targets.sum()` must be zero.
 - **Array Format**: Input arrays must be C-contiguous and use float64 (NumPy's default).
-- **Input lifetime**: The solver retains its input arrays. Keep them unchanged while using the solver.
+- **Input lifetime**: Keep the weight arrays and any eager cost matrix unchanged while using the solver. The coordinate constructor copies the point arrays.
 
 ## Selecting large C++ tests
 

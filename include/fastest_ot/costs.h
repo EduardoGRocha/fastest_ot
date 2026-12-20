@@ -16,6 +16,9 @@
 
 namespace fastest_ot {
 
+/// Metric selector for the coordinate-based lazy solve overloads.
+enum class Metric { kEuclidean, kL1, kSquaredEuclidean };
+
 // ============================================================================
 // Abstract Cost Kernel
 // ============================================================================
@@ -220,6 +223,27 @@ class SquaredEuclideanKernel : public PointCloudKernel {
     return sum;
   }
 };
+
+namespace detail {
+
+inline std::shared_ptr<CostKernel> makePointCloudCostKernel(
+    Metric metric, const double* srcCoords, size_t numSources,
+    const double* tgtCoords, size_t numTargets, size_t numDims) {
+  switch (metric) {
+    case Metric::kL1:
+      return std::make_shared<L1Kernel>(srcCoords, numSources, tgtCoords,
+                                        numTargets, numDims);
+    case Metric::kSquaredEuclidean:
+      return std::make_shared<SquaredEuclideanKernel>(
+          srcCoords, numSources, tgtCoords, numTargets, numDims);
+    case Metric::kEuclidean:
+    default:
+      return std::make_shared<EuclideanKernel>(srcCoords, numSources, tgtCoords,
+                                               numTargets, numDims);
+  }
+}
+
+}  // namespace detail
 
 // ============================================================================
 // CallbackKernel — user-defined / FFI cost function (Numba-compatible)

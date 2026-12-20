@@ -7,8 +7,10 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/string_view.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,15 +18,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "fastest_ot/costs.h"
 #include "fastest_ot/dense_network_simplex.h"
 #include "fastest_ot/full_bipartitegraph.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
 using namespace fastest_ot;
+
+using Coordinates = nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig>;
 
 // Own Python references outside the native kernel. They are only touched with
 // the GIL held; native workers only access CallbackKernel and user_data.
@@ -186,6 +193,14 @@ class PythonSolver {
     return {static_cast<int>(sourceCount), static_cast<int>(targetCount)};
   }
 
+  static Metric _parseMetric(std::string_view metric) {
+    if (metric == "euclidean") return Metric::kEuclidean;
+    if (metric == "squared_euclidean") return Metric::kSquaredEuclidean;
+    if (metric == "l1") return Metric::kL1;
+    throw std::invalid_argument(
+        "metric must be 'euclidean', 'squared_euclidean', or 'l1'");
+  }
+
   void _initialize(int numSources, int numTargets, CostProvider provider) {
     const uint64_t numNodes = static_cast<uint64_t>(numSources) + numTargets;
     const uint64_t numArcs = static_cast<uint64_t>(numSources) * numTargets;
@@ -235,6 +250,40 @@ class PythonSolver {
     _initialize(numSources, numTargets,
                 CostProvider::FromKernel(std::move(nativeKernel), numSources,
                                          numTargets));
+  }
+
+  PythonSolver(Vector sources, Vector targets, Coordinates srcCoords,
+               Coordinates tgtCoords, std::string_view metric)
+      : sources_(sources), targets_(targets) {
+    const auto [numSources, numTargets] = _dimensions();
+    if (srcCoords.shape(0) != static_cast<size_t>(numSources) ||
+        tgtCoords.shape(0) != static_cast<size_t>(numTargets)) {
+      throw std::invalid_argument(
+          "coordinate row counts must match the source and target weights");
+    }
+    const size_t numDims = srcCoords.shape(1);
+    if (numDims == 0 || tgtCoords.shape(1) != numDims) {
+      throw std::invalid_argument(
+          "source and target coordinate dimensions must match and be positive");
+    }
+
+    const auto selectedMetric = _parseMetric(metric);
+    nb::gil_scoped_release release;
+    const auto isFinite = [](double coordinate) {
+      return std::isfinite(coordinate);
+    };
+    if (!std::all_of(srcCoords.data(), srcCoords.data() + srcCoords.size(),
+                     isFinite) ||
+        !std::all_of(tgtCoords.data(), tgtCoords.data() + tgtCoords.size(),
+                     isFinite)) {
+      throw std::invalid_argument("coordinates must be finite");
+    }
+    auto kernel = detail::makePointCloudCostKernel(
+        selectedMetric, srcCoords.data(), numSources, tgtCoords.data(),
+        numTargets, numDims);
+    _initialize(
+        numSources, numTargets,
+        CostProvider::FromKernel(std::move(kernel), numSources, numTargets));
   }
 
   int run(uint64_t maxIterations = 0) {
@@ -314,6 +363,18 @@ NB_MODULE(_fastest_ot, m) {
                     PythonNativeCostKernel&>(),
            "sources"_a, "targets"_a, "kernel"_a, nb::keep_alive<1, 4>(),
            "Create a lazy solver using a native row-slice cost callback.")
+      .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
+                    nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
+                    Coordinates, Coordinates, std::string_view>(),
+           "sources"_a, "targets"_a, "source_coords"_a, "target_coords"_a,
+           "metric"_a = "euclidean",
+           R"pbdoc(
+             Create a lazy solver from source and target coordinates.
+
+             Each row is a point in a shared coordinate dimension. The metric
+             is "euclidean", "squared_euclidean", or "l1". Coordinates are
+             copied into the solver's internal layout.
+           )pbdoc")
       .def("run", &PythonSolver::run, "max_iters"_a = 0,
            nb::call_guard<nb::gil_scoped_release>(),
            "Run the solver. Returns ProblemType status.")
