@@ -194,25 +194,26 @@ print(f"Flow matrix:\n{flows}")
 #### Lazy solve with Euclidean costs
 
 Build a reusable cost kernel from point coordinates and pass it to
-`DenseNetworkSimplex`. This example transports one unit of mass from `(0, 0)`
-to `(3, 4)`.
+`DenseNetworkSimplex`. This 2D example transports one unit of mass from each
+of three sources to three targets: `(0, 0)` to `(3, 4)` (cost `5`),
+`(10, 0)` to `(10, 2)` (cost `2`), and `(20, 0)` to `(20, 3)` (cost `3`).
 
 ```python
 import numpy as np
 from fastest_ot import DenseNetworkSimplex, build_cost_kernel
 
 kernel = build_cost_kernel(
-    source_coords=np.array([[0.0, 0.0]]),
-    target_coords=np.array([[3.0, 4.0]]),
+    source_coords=np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]]),
+    target_coords=np.array([[3.0, 4.0], [10.0, 2.0], [20.0, 3.0]]),
     metric="euclidean",
 )
 solver = DenseNetworkSimplex(
-    sources=np.array([1.0]),
-    targets=np.array([-1.0]),
+    sources=np.array([1.0, 1.0, 1.0]),
+    targets=np.array([-1.0, -1.0, -1.0]),
     kernel=kernel,
 )
 solver.run()
-print(solver.objective_value())  # 5.0
+print(solver.objective_value())  # 10.0
 ```
 
 The supported metrics are `"euclidean"` (the default), `"squared_euclidean"`,
