@@ -156,6 +156,7 @@ gtest_discover_tests(fastestOT_test DISCOVERY_MODE PRE_TEST
 
 # Python bindings with nanobind
 nanobind_add_module(_fastest_ot
+    NOMINSIZE
     src/python_bindings.cpp
 )
 target_link_libraries(_fastest_ot PRIVATE ot_core)
