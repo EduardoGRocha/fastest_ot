@@ -33,23 +33,82 @@ using namespace fastest_ot;
 
 using Coordinates = nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig>;
 
-// Own Python references outside the native kernel. They are only touched with
-// the GIL held; native workers only access CallbackKernel and user_data.
-class PythonNativeCostKernel {
+// Shared base for pre-built and native callback cost kernels.
+class PythonCostKernel {
  public:
-  PythonNativeCostKernel(uintptr_t address, std::optional<double> maxCost, uintptr_t userData,
-                         nb::object owners)
-      : owners_(std::move(owners)),
-        kernel_(std::make_shared<CallbackKernel>(
-            reinterpret_cast<CallbackKernel::SliceFn>(address),
-            reinterpret_cast<void*>(userData), maxCost)) {}
+  explicit PythonCostKernel(std::shared_ptr<CostKernel> kernel)
+      : kernel_(std::move(kernel)) {}
+
+  PythonCostKernel(std::shared_ptr<CostKernel> kernel, size_t numSources,
+                   size_t numTargets)
+      : kernel_(std::move(kernel)),
+        expectedDims_(std::pair{numSources, numTargets}) {}
+
+  virtual ~PythonCostKernel() = default;
 
   std::shared_ptr<CostKernel> kernel() const { return kernel_; }
+  std::optional<std::pair<size_t, size_t>> expectedDimensions() const {
+    return expectedDims_;
+  }
+
+ private:
+  std::shared_ptr<CostKernel> kernel_;
+  std::optional<std::pair<size_t, size_t>> expectedDims_;
+};
+
+// Own Python references outside the native kernel. They are only touched with
+// the GIL held; native workers only access CallbackKernel and user_data.
+class PythonNativeCostKernel : public PythonCostKernel {
+ public:
+  PythonNativeCostKernel(uintptr_t address, std::optional<double> maxCost,
+                         uintptr_t userData, nb::object owners)
+      : PythonCostKernel(std::make_shared<CallbackKernel>(
+            reinterpret_cast<CallbackKernel::SliceFn>(address),
+            reinterpret_cast<void*>(userData), maxCost)),
+        owners_(std::move(owners)) {}
 
  private:
   nb::object owners_;
-  std::shared_ptr<CallbackKernel> kernel_;
 };
+
+static Metric _parseMetric(std::string_view metric) {
+  if (metric == "euclidean") return Metric::kEuclidean;
+  if (metric == "squared_euclidean") return Metric::kSquaredEuclidean;
+  if (metric == "l1") return Metric::kL1;
+  throw std::invalid_argument(
+      "metric must be 'euclidean', 'squared_euclidean', or 'l1'");
+}
+
+static PythonCostKernel _buildCostKernel(Coordinates srcCoords,
+                                         Coordinates tgtCoords,
+                                         std::string_view metric) {
+  const size_t numSources = srcCoords.shape(0);
+  const size_t numTargets = tgtCoords.shape(0);
+  const size_t numDims = srcCoords.shape(1);
+  if (numSources == 0 || numTargets == 0) {
+    throw std::invalid_argument("source and target counts must be positive");
+  }
+  if (numDims == 0 || tgtCoords.shape(1) != numDims) {
+    throw std::invalid_argument(
+        "source and target coordinate dimensions must match and be positive");
+  }
+
+  const auto selectedMetric = _parseMetric(metric);
+  nb::gil_scoped_release release;
+  const auto isFinite = [](double coordinate) {
+    return std::isfinite(coordinate);
+  };
+  if (!std::all_of(srcCoords.data(), srcCoords.data() + srcCoords.size(),
+                   isFinite) ||
+      !std::all_of(tgtCoords.data(), tgtCoords.data() + tgtCoords.size(),
+                   isFinite)) {
+    throw std::invalid_argument("coordinates must be finite");
+  }
+  auto kernel = detail::makePointCloudCostKernel(
+      selectedMetric, srcCoords.data(), numSources, tgtCoords.data(),
+      numTargets, numDims);
+  return PythonCostKernel(std::move(kernel), numSources, numTargets);
+}
 
 // Base class for polymorphic solver handling
 class PythonSolverBase {
@@ -193,14 +252,6 @@ class PythonSolver {
     return {static_cast<int>(sourceCount), static_cast<int>(targetCount)};
   }
 
-  static Metric _parseMetric(std::string_view metric) {
-    if (metric == "euclidean") return Metric::kEuclidean;
-    if (metric == "squared_euclidean") return Metric::kSquaredEuclidean;
-    if (metric == "l1") return Metric::kL1;
-    throw std::invalid_argument(
-        "metric must be 'euclidean', 'squared_euclidean', or 'l1'");
-  }
-
   void _initialize(int numSources, int numTargets, CostProvider provider) {
     const uint64_t numNodes = static_cast<uint64_t>(numSources) + numTargets;
     const uint64_t numArcs = static_cast<uint64_t>(numSources) * numTargets;
@@ -242,48 +293,21 @@ class PythonSolver {
         CostProvider::FromMatrix(costs_.data(), numSources, numTargets));
   }
 
-  PythonSolver(Vector sources, Vector targets, PythonNativeCostKernel& kernel)
+  PythonSolver(Vector sources, Vector targets, const PythonCostKernel& kernel)
       : sources_(sources), targets_(targets) {
     const auto [numSources, numTargets] = _dimensions();
+    if (const auto expected = kernel.expectedDimensions()) {
+      if (expected->first != static_cast<size_t>(numSources) ||
+          expected->second != static_cast<size_t>(numTargets)) {
+        throw std::invalid_argument(
+            "kernel dimensions must match the source and target counts");
+      }
+    }
     auto nativeKernel = kernel.kernel();
     nb::gil_scoped_release release;
     _initialize(numSources, numTargets,
                 CostProvider::FromKernel(std::move(nativeKernel), numSources,
                                          numTargets));
-  }
-
-  PythonSolver(Vector sources, Vector targets, Coordinates srcCoords,
-               Coordinates tgtCoords, std::string_view metric)
-      : sources_(sources), targets_(targets) {
-    const auto [numSources, numTargets] = _dimensions();
-    if (srcCoords.shape(0) != static_cast<size_t>(numSources) ||
-        tgtCoords.shape(0) != static_cast<size_t>(numTargets)) {
-      throw std::invalid_argument(
-          "coordinate row counts must match the source and target weights");
-    }
-    const size_t numDims = srcCoords.shape(1);
-    if (numDims == 0 || tgtCoords.shape(1) != numDims) {
-      throw std::invalid_argument(
-          "source and target coordinate dimensions must match and be positive");
-    }
-
-    const auto selectedMetric = _parseMetric(metric);
-    nb::gil_scoped_release release;
-    const auto isFinite = [](double coordinate) {
-      return std::isfinite(coordinate);
-    };
-    if (!std::all_of(srcCoords.data(), srcCoords.data() + srcCoords.size(),
-                     isFinite) ||
-        !std::all_of(tgtCoords.data(), tgtCoords.data() + tgtCoords.size(),
-                     isFinite)) {
-      throw std::invalid_argument("coordinates must be finite");
-    }
-    auto kernel = detail::makePointCloudCostKernel(
-        selectedMetric, srcCoords.data(), numSources, tgtCoords.data(),
-        numTargets, numDims);
-    _initialize(
-        numSources, numTargets,
-        CostProvider::FromKernel(std::move(kernel), numSources, numTargets));
   }
 
   int run(uint64_t maxIterations = 0) {
@@ -339,10 +363,22 @@ NB_MODULE(_fastest_ot, m) {
       .value("UNBOUNDED", DefaultSolver::UNBOUNDED)
       .value("MAX_ITER_REACHED", DefaultSolver::MAX_ITER_REACHED);
 
-  nb::class_<PythonNativeCostKernel>(m, "_NativeCostKernel")
+  nb::class_<PythonCostKernel>(m, "_CostKernel");
+
+  nb::class_<PythonNativeCostKernel, PythonCostKernel>(m, "_NativeCostKernel")
       .def(nb::init<uintptr_t, std::optional<double>, uintptr_t, nb::object>(),
            "address"_a, "max_cost"_a.none(), "user_data"_a = 0,
            "owners"_a = nb::tuple());
+
+  m.def("build_cost_kernel", &_buildCostKernel, "source_coords"_a,
+        "target_coords"_a, "metric"_a = "euclidean",
+        R"pbdoc(
+          Build a reusable point-cloud cost kernel from coordinates.
+
+          Each row is a point in a shared positive coordinate dimension. The
+          metric is "euclidean", "squared_euclidean", or "l1". Coordinates are
+          copied into the kernel's internal layout.
+        )pbdoc");
 
   // Main solver class
   nb::class_<PythonSolver>(m, "DenseNetworkSimplex")
@@ -360,20 +396,12 @@ NB_MODULE(_fastest_ot, m) {
            )pbdoc")
       .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
                     nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    PythonNativeCostKernel&>(),
+                    const PythonCostKernel&>(),
            "sources"_a, "targets"_a, "kernel"_a, nb::keep_alive<1, 4>(),
-           "Create a lazy solver using a native row-slice cost callback.")
-      .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    Coordinates, Coordinates, std::string_view>(),
-           "sources"_a, "targets"_a, "source_coords"_a, "target_coords"_a,
-           "metric"_a = "euclidean",
            R"pbdoc(
-             Create a lazy solver from source and target coordinates.
+             Create a lazy solver using a pre-built cost kernel.
 
-             Each row is a point in a shared coordinate dimension. The metric
-             is "euclidean", "squared_euclidean", or "l1". Coordinates are
-             copied into the solver's internal layout.
+             Accepts kernels returned by build_cost_kernel() or NativeCostKernel.
            )pbdoc")
       .def("run", &PythonSolver::run, "max_iters"_a = 0,
            nb::call_guard<nb::gil_scoped_release>(),

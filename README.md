@@ -193,19 +193,23 @@ print(f"Flow matrix:\n{flows}")
 
 #### Lazy solve with Euclidean costs
 
-Pass point coordinates to compute costs on demand. This example transports one
-unit of mass from `(0, 0)` to `(3, 4)`.
+Build a reusable cost kernel from point coordinates and pass it to
+`DenseNetworkSimplex`. This example transports one unit of mass from `(0, 0)`
+to `(3, 4)`.
 
 ```python
 import numpy as np
-from fastest_ot import DenseNetworkSimplex
+from fastest_ot import DenseNetworkSimplex, build_cost_kernel
 
-solver = DenseNetworkSimplex(
-    sources=np.array([1.0]),
-    targets=np.array([-1.0]),
+kernel = build_cost_kernel(
     source_coords=np.array([[0.0, 0.0]]),
     target_coords=np.array([[3.0, 4.0]]),
     metric="euclidean",
+)
+solver = DenseNetworkSimplex(
+    sources=np.array([1.0]),
+    targets=np.array([-1.0]),
+    kernel=kernel,
 )
 solver.run()
 print(solver.objective_value())  # 5.0
@@ -236,11 +240,18 @@ Create a solver instance. The lengths of `sources` and `targets` determine the p
 - `targets` is a one-dimensional NumPy array of nonpositive demands.
 - `costs` is a C-contiguous NumPy matrix of shape `(len(sources), len(targets))`.
 
-**`DenseNetworkSimplex(sources, targets, source_coords, target_coords, metric="euclidean")`**
+**`DenseNetworkSimplex(sources, targets, kernel)`**
 
-Create a lazy solver with a built-in metric. Pass finite coordinate arrays of
-shape `(len(sources), d)` and `(len(targets), d)` for the same positive dimension
-count `d`. The solver copies the coordinates into its internal layout.
+Create a lazy solver using a pre-built cost kernel from `build_cost_kernel()` or
+`NativeCostKernel`. For coordinate kernels, `len(sources)` and `len(targets)`
+must match the kernel's source and target counts.
+
+**`build_cost_kernel(source_coords, target_coords, metric="euclidean")`**
+
+Build a reusable point-cloud cost kernel from finite coordinate arrays of shape
+`(n1, d)` and `(n2, d)` for the same positive dimension count `d`. Supported
+metrics are `"euclidean"`, `"squared_euclidean"`, and `"l1"`. Coordinates are
+copied into the kernel's internal layout.
 
 **Methods:**
 
@@ -263,7 +274,7 @@ count `d`. The solver copies the coordinates into its internal layout.
 
 - **Supply/Demand Balance**: Only balanced problems are supported. Total supply must equal total demand. With negative target demands, `sources.sum() + targets.sum()` must be zero.
 - **Array Format**: Input arrays must be C-contiguous and use float64 (NumPy's default).
-- **Input lifetime**: Keep the weight arrays and any eager cost matrix unchanged while using the solver. The coordinate constructor copies the point arrays.
+- **Input lifetime**: Keep the weight arrays and any eager cost matrix unchanged while using the solver. `build_cost_kernel()` copies the point arrays, so the resulting kernel can be reused independently of the original coordinate buffers.
 
 ## Selecting large C++ tests
 

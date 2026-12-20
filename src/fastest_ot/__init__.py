@@ -25,13 +25,19 @@ Example usage:
 """
 
 __version__ = "0.1.0"
-__all__ = ["DenseNetworkSimplex", "ProblemType", "NativeCostKernel", "get_include"]
+__all__ = [
+    "DenseNetworkSimplex",
+    "ProblemType",
+    "NativeCostKernel",
+    "build_cost_kernel",
+    "get_include",
+]
 
 from pathlib import Path
 
 # Respect installed extensions and explicit PYTHONPATH before a local fallback.
 try:
-    from _fastest_ot import DenseNetworkSimplex, ProblemType
+    from _fastest_ot import DenseNetworkSimplex, ProblemType, build_cost_kernel
 except ModuleNotFoundError as error:
     if error.name != "_fastest_ot":
         raise
@@ -40,7 +46,7 @@ except ModuleNotFoundError as error:
     if not build_dir.is_dir():
         raise ImportError("Build fastest_ot first with pip install -e .") from error
     sys.path.append(str(build_dir))
-    from _fastest_ot import DenseNetworkSimplex, ProblemType
+    from _fastest_ot import DenseNetworkSimplex, ProblemType, build_cost_kernel
 
 from .native_costs import NativeCostKernel
 

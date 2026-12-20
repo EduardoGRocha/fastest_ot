@@ -6,7 +6,7 @@ Test suite for fastest_ot Python bindings
 import numpy as np
 
 import _fastest_ot
-from fastest_ot import DenseNetworkSimplex, ProblemType
+from fastest_ot import DenseNetworkSimplex, ProblemType, build_cost_kernel
 
 
 def dense_test_flow(solver, expected_shape):
@@ -189,9 +189,8 @@ def test_lazy_coordinate_metrics_match_eager():
     # When solving each metric with both cost input paths
     for metric, costs in costs_by_metric.items():
         eager = DenseNetworkSimplex(sources, targets, costs)
-        lazy = DenseNetworkSimplex(
-            sources, targets, src_coords, tgt_coords, metric=metric
-        )
+        kernel = build_cost_kernel(src_coords, tgt_coords, metric=metric)
+        lazy = DenseNetworkSimplex(sources, targets, kernel=kernel)
         assert eager.run() == lazy.run() == ProblemType.OPTIMAL.value
 
         # Then the lazy result matches the eager objective and satisfies the marginals
@@ -202,42 +201,54 @@ def test_lazy_coordinate_metrics_match_eager():
         assert_optimal(lazy, flows, costs)
 
 
-def test_lazy_coordinates_default_and_lifetime():
-    # Given two points a Euclidean distance of five apart
-    supply = np.ones(1)
-    src_coords = np.array([[0.0, 0.0]])
+def test_built_kernel_default_lifetime_and_reuse():
+    # Given two source points and one target point with Euclidean costs 5 and 0
+    src_coords = np.array([[0.0, 0.0], [3.0, 4.0]])
     tgt_coords = np.array([[3.0, 4.0]])
     src_coords.setflags(write=False)
 
-    # When constructing with the default metric and editing the original target
-    solver = DenseNetworkSimplex(supply, -supply, src_coords, tgt_coords)
+    # When building with the default metric, mutating the target, and reusing the kernel
+    kernel = build_cost_kernel(src_coords, tgt_coords)
     tgt_coords.fill(0)
-    status = solver.run()
+    first = DenseNetworkSimplex(np.array([1.0, 0.0]), np.array([-1.0]), kernel=kernel)
+    second = DenseNetworkSimplex(np.array([0.0, 2.0]), np.array([-2.0]), kernel=kernel)
+    assert first.run() == second.run() == ProblemType.OPTIMAL.value
 
-    # Then the solver uses its own copy of the original coordinates
-    assert status == ProblemType.OPTIMAL.value
-    np.testing.assert_allclose(solver.objective_value(), 5.0)
+    # Then both solves use the kernel's copy of the original coordinates
+    np.testing.assert_allclose(first.objective_value(), 5.0)
+    np.testing.assert_allclose(second.objective_value(), 0.0)
 
 
-def test_lazy_coordinates_reject_invalid_inputs():
-    # Given one unit of mass and a valid one-point coordinate array
-    supply = np.ones(1)
+def test_build_cost_kernel_rejects_invalid_inputs():
+    # Given a valid one-point coordinate array
     points = np.zeros((1, 2))
 
-    # When constructing with invalid coordinate arrays or a metric name
+    # When building a kernel with invalid coordinates, shapes, or metric
     # Then construction raises ValueError
-    with np.testing.assert_raises_regex(ValueError, "coordinate row counts"):
-        DenseNetworkSimplex(supply, -supply, np.zeros((2, 2)), points)
-    with np.testing.assert_raises_regex(ValueError, "coordinate row counts"):
-        DenseNetworkSimplex(supply, -supply, points, np.zeros((2, 2)))
+    with np.testing.assert_raises_regex(ValueError, "positive"):
+        build_cost_kernel(np.empty((0, 2)), points)
+    with np.testing.assert_raises_regex(ValueError, "positive"):
+        build_cost_kernel(points, np.empty((0, 2)))
     with np.testing.assert_raises_regex(ValueError, "dimensions must match"):
-        DenseNetworkSimplex(supply, -supply, points, np.zeros((1, 3)))
+        build_cost_kernel(points, np.zeros((1, 3)))
     with np.testing.assert_raises_regex(ValueError, "dimensions must match"):
-        DenseNetworkSimplex(supply, -supply, points[:, :0], points[:, :0])
+        build_cost_kernel(points[:, :0], points[:, :0])
     with np.testing.assert_raises_regex(ValueError, "coordinates must be finite"):
-        DenseNetworkSimplex(supply, -supply, points, np.full((1, 2), np.nan))
+        build_cost_kernel(points, np.full((1, 2), np.nan))
     with np.testing.assert_raises_regex(ValueError, "metric must be"):
-        DenseNetworkSimplex(supply, -supply, points, points, metric="cosine")
+        build_cost_kernel(points, points, metric="cosine")
+
+
+def test_kernel_dimension_mismatch_rejected():
+    # Given a kernel built for two sources and three targets
+    kernel = build_cost_kernel(np.zeros((2, 2)), np.zeros((3, 2)))
+
+    # When constructing a solver whose weights do not match those counts
+    # Then construction raises ValueError
+    with np.testing.assert_raises_regex(ValueError, "kernel dimensions"):
+        DenseNetworkSimplex(np.ones(1), -np.ones(3), kernel=kernel)
+    with np.testing.assert_raises_regex(ValueError, "kernel dimensions"):
+        DenseNetworkSimplex(np.ones(2), -np.ones(2), kernel=kernel)
 
 
 def test_enum_values():
@@ -270,8 +281,9 @@ if __name__ == '__main__':
     test_unbalanced_rejection()
     test_invalid_dimensions()
     test_lazy_coordinate_metrics_match_eager()
-    test_lazy_coordinates_default_and_lifetime()
-    test_lazy_coordinates_reject_invalid_inputs()
+    test_built_kernel_default_lifetime_and_reuse()
+    test_build_cost_kernel_rejects_invalid_inputs()
+    test_kernel_dimension_mismatch_rejected()
     print()
     
     print("\n✅ All tests passed!")
