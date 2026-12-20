@@ -35,9 +35,27 @@ This project can be seen as a clean-sheet reimplementation of the network simple
 
 The dense solver supports eager and lazy modes. Lazy mode avoids the `O(N*M)` memory cost by using a sparse representation of the flow matrix and computing costs on the fly. The separate sparse-graph solver remains planned.
 
-## Current benchmark numbers
+## Current Benchmark Numbers
 
-Notice that the numbers for the LEMON library are not available for all instances because of the large memory footprint. At some stage of the implementation, the code kept the overhead of 1 byte per arc to store the states. This was an improvement to the previously 21 bytes per arc that were required, but still meant that a 100Kx100K instance needed 10 GB of memory just for the states. This was still not ideal, but we assumed that the runtime would explode before memory would become an issue. Now, with the improvements brought in by repository, it turns out that it is possible to tackle even larger instances (500K x 500K), where even one bit per arc would be prohibitive. This improvement in memory consumption alone would already justify the entire project.
+Both lazy solvers ran on the same 40K × 40K instance with 2D squared-Euclidean
+costs on an AMD Ryzen 7 9800X3D running Linux. Their optimal costs agreed to
+floating-point precision.
+
+| Solver | Threads | Solve time |
+| --- | ---: | ---: |
+| fastestOT | 1 | 20.298 s |
+| fastestOT | 16 | 6.318 s |
+| [POT `emd2_lazy` (PR #813)](https://github.com/PythonOT/POT/pull/813) | 1 | 266.885 s |
+
+fastestOT was **13.1× faster at the same thread count**. Its times are the
+medians of three runs and include C++ solver initialization. The POT time is
+for one call to `emd2_lazy`.
+
+The older POT reference solver stores each arc state as a signed byte.
+The [POT lazy solver benchmarked here](https://github.com/PythonOT/POT/blob/a35dba75478c647c65ae216c2b1b72f2bd1fc6a7/ot/lp/EMD_wrapper.cpp#L603-L607)
+packs each state into two bits, which still takes about **400 MB** for 1.6
+billion real arcs. fastestOT stores basis membership sparsely, so it avoids
+allocating state for every arc.
 
 ## Design Philosophy
 
