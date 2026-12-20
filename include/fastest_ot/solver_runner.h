@@ -16,9 +16,6 @@ namespace fastest_ot {
 
 static constexpr int UNLIMITED_ITERATIONS{0};
 
-/// Metric selector for the coordinate-based lazy solve overloads.
-enum class Metric { kEuclidean, kL1, kSquaredEuclidean };
-
 namespace detail {
 
 // Validate arithmetic before selecting narrow index types or reading buffers.
@@ -222,22 +219,8 @@ inline double solve_ot_fastest_lazy(
   if (!sourceCoords || !targetCoords || numDims == 0) {
     throw std::invalid_argument("coordinate buffers and dimension count must be nonempty");
   }
-  std::shared_ptr<CostKernel> kernel;
-  switch (metric) {
-    case Metric::kL1:
-      kernel =
-          std::make_shared<L1Kernel>(sourceCoords, n, targetCoords, m, numDims);
-      break;
-    case Metric::kSquaredEuclidean:
-      kernel = std::make_shared<SquaredEuclideanKernel>(
-          sourceCoords, n, targetCoords, m, numDims);
-      break;
-    case Metric::kEuclidean:
-    default:
-      kernel = std::make_shared<EuclideanKernel>(sourceCoords, n, targetCoords,
-                                                 m, numDims);
-      break;
-  }
+  auto kernel = detail::makePointCloudCostKernel(metric, sourceCoords, n,
+                                                 targetCoords, m, numDims);
   return solve_ot_fastest_lazy(n, m, sources, targets, std::move(kernel),
                                maxIters);
 }
