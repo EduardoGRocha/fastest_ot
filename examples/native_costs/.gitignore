@@ -1,0 +1,4 @@
+*.so
+*.pyd
+build/
+*.egg-info/

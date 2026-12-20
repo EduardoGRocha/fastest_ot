@@ -1,0 +1,236 @@
+A humble attempt to be the fastest exact optimal transport solver available.
+
+Maintainer: [Eduardo Rocha](https://www.linkedin.com/in/egrocha/).
+
+See [DESIGN.md](./DESIGN.md) for a detailed walkthrough the design decisions.
+
+## Why?
+
+This repo is another reimplementation of a network simplex algorithm. So the question is why? To answer that, it is important to understand the state of its reference open source.
+
+As far as I am aware, the current reference implementation for the network simplex algorithm is the version implemented in the LEMON graph library as part of [Péter Kovács's Ph.D. project](https://egres.elte.hu/tr/egres-13-04_September_2013.pdf). Unfortunately, the library seems to not be receiving updates recently (in fact, [the project's website](https://lemon.cs.elte.hu/) is dead, but luckily there is a mirror on [Github](https://github.com/The-OpenROAD-Project/lemon-graph)).
+
+While there are good alternatives for most open source graph algorithms, there doesn't seem to be other available alternatives for exact EMD computation. On the other hand, there is demand for this algorithm and many implementations deal with that by manually copying the original code and adding their modification (e.g. [Nicolas Bonneel's reimplementation of the algorithm](https://github.com/nbonneel/network_simplex)).
+As far as I am aware, the current best (i.e. fastest and most feature-rich) implementation is available as part of the [Python Optimal Transport (POT) library](https://github.com/PythonOT/POT).
+
+However, that piece of code has never been fully maintained. Instead, only local modifications are added without
+major modifications. This approach has reached its limitation. With every addition, the code became more
+entangled and difficult to reason about its correctness. Furthermore, by attempting to be overly generic, 
+significant optimizations are blocked.
+
+Scanning through the code, I identified the following flaws in the current POT implementation (most carried over from other codebases): 
+
+- Outdated C++ standard, missing on features that would improve maintainability
+- Lack of abstractions for complex internal data structure such as the spanning tree
+- Suboptimal memory access pattern and memory allocation
+- Limited SIMD and multi-thread support
+- Lack of C++ tests and benchmarks (one needs to use the Python bindings to run them)
+
+## What?
+
+This project can be seen as a clean-sheet reimplementation of the network simplex algorithms that aims at addressing these deficiencies. We aim at providing two solvers:
+
+1. A dense solver when arcs have no capacity constraints.
+2. A sparse solver for the situation when many arcs have empty capacity (or prohibitively high costs).
+
+The dense solver supports eager and lazy modes. Lazy mode avoids the `O(N*M)` memory cost by using a sparse representation of the flow matrix and computing costs on the fly. The separate sparse-graph solver remains planned.
+
+## Current benchmark numbers
+
+Notice that the numbers for the LEMON library are not available for all instances because of the large memory footprint. At some stage of the implementation, the code kept the overhead of 1 byte per arc to store the states. This was an improvement to the previously 21 bytes per arc that were required, but still meant that a 100Kx100K instance needed 10 GB of memory just for the states. This was still not ideal, but we assumed that the runtime would explode before memory would become an issue. Now, with the improvements brought in by repository, it turns out that it is possible to tackle even larger instances (500K x 500K), where even one bit per arc would be prohibitive. This improvement in memory consumption alone would already justify the entire project.
+
+## Design Philosophy
+
+As a design philosophy, we want to offer the best performance without limiting what the user can do. At the same time, we want to keep the set of responsibilities for the sovler small. This means:
+
+- We skip the copy of the flow matrix
+  - In the eager case, we pass a pointer as cost matrix. This pointer is not modified, but the user must ensure that the pointer is valid throughout the code's lifecycle
+- We do not compact the flow matrix (to remove 0 capacity supply/demand nodes)
+  - The user has to explicitly compact the matrix, if desired
+- We do not rely on general abstractions. Instead, each solver has its own implementation
+- We do not offer arcMixing. The user needs to perform the mixing outside the solver, if desired
+
+## License
+
+fastestOT's solver is a full rewrite of POT's solver. The rewrite would probably grant its own license terms, but decided to keep [MIT License](LICENSE.md).
+
+The vendored POT code includes the [POT license](include/pot/LICENSE). The LEMON
+license is included alongside the LEMON-derived code in
+[POT](include/pot/LICENSE.LEMON) and
+[Bonneel’s reference solver](include/bonneel_ot/LICENSE.LEMON).
+
+
+## TODO
+
+If you would like to contribute, here is the set of features up for consideration
+
+- [ ] Verify builds and tests on macOS, Windows, and Arm
+- [ ] Provide a utility function to perform arc mixing
+- [ ] Provide functionality to compact the cost matrix to remove nodes with zero supply/demand
+- [ ] Provide functionality for warm start
+- [ ] Implement the sparse solver
+- [ ] Implement integer/float costs and flows
+- [ ] Add the Leq/Geq solvers for unbalanced problems (these were also broken in the original implementation)
+
+---
+
+## Getting Started
+
+### C++ Usage
+
+A source build needs a C++20 compiler, CMake 3.28.3 or newer, and Python 3.10 or newer with development headers. Install NumPy to run the Python examples and tests.
+
+Clone the [fastestOT repository](https://github.com/EduardoGRocha/fot) and build it with CMake.
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --build build --target generate_test_data
+ctest --test-dir build --output-on-failure
+```
+
+See [the dense solver architecture](designs/solver-architecture.md) for component
+responsibilities and input contracts.
+
+The C++ API is in `include/fastest_ot/solver_runner.h`; CMake builds the
+`fastestOT_test` executable and `_fastest_ot` Python extension. Test
+fixtures are generated locally under the ignored `data/` directory. Run
+`generate_test_data` after a fresh clone or when adding test cases. The target
+reuses existing fixtures and computes any missing references. The default suite
+includes solver instances through 10K × 10K. To generate and run the larger
+instances, configure with `-DFASTEST_OT_ENABLE_LARGE_TESTS=ON` and rerun the
+generation target. On hosts with many cores, set `OMP_NUM_THREADS` to a small
+value when running the Bonneel reference tests to avoid oversubscription.
+
+After building, run the Python binding checks with:
+
+```sh
+PYTHONPATH="$PWD/build:$PWD/src" python3 tests/python_bindings_test.py
+```
+
+### Platform support
+
+Linux x86-64 has been tested. The code was developed with portability in mind,
+including runtime SIMD selection and platform-specific build paths. macOS,
+Windows, and Arm are best-effort targets and have yet to be tested.
+
+### SIMD build modes
+
+C++ consumers should link the CMake target `ot_core` to include the SIMD kernels.
+The default build uses Highway runtime dispatch for built-in cost kernels and
+reduced-cost scans. Highway selects a SIMD target supported by the CPU.
+For a build tuned to the current machine, use one of the following commands.
+
+```sh
+cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release -DFASTEST_OT_NATIVE_TUNING=ON
+python -m pip install . -Ccmake.define.FASTEST_OT_NATIVE_TUNING=ON
+```
+
+Native mode uses compile-time SIMD selection. GCC and Clang use host tuning
+where supported. MSVC on x64 uses AVX2, which requires an AVX2-capable host.
+Use the default build for binaries intended to run on other CPUs.
+
+### Python Bindings
+
+The project now includes Python bindings via nanobind, allowing you to use the high-performance solver from Python with NumPy arrays.
+
+#### Installation
+
+```bash
+# Build and install in editable mode (development)
+pip install -e .
+
+# Or install from source
+pip install .
+```
+
+#### Quick Start
+
+```python
+import numpy as np
+from fastest_ot import DenseNetworkSimplex
+
+# Create a simple optimal transport problem
+n1, n2 = 3, 3
+sources = np.array([1.0, 1.0, 1.0])  # Supply at each source
+targets = np.array([-1.0, -1.0, -1.0])  # Demand at each target (negative)
+costs = np.random.rand(n1, n2)  # Transport costs
+
+# Create and run solver
+solver = DenseNetworkSimplex(sources, targets, costs)
+status = solver.run()
+
+# Extract results
+rows, cols, values, shape = solver.flow_matrix()
+flows = np.zeros(shape)
+flows[rows, cols] = values
+objective = solver.objective_value()
+potentials = np.array(solver.potentials())
+
+print(f"Status: {status}")
+print(f"Optimal cost: {objective}")
+print(f"Flow matrix:\n{flows}")
+```
+
+#### Custom native cost functions
+
+`NativeCostKernel` accepts batched row-slice callbacks compiled with C/C++,
+Cython, or Numba. Costs are evaluated lazily without a Python callback or a full
+cost matrix. Supply a finite, nonnegative upper bound to avoid scanning all
+arc costs during initialization.
+
+See [the native cost API](docs/native_costs.md) and the runnable
+[raw/normalized Levenshtein examples](examples/native_costs/README.md#levenshtein). Optimized
+[external Euclidean examples](examples/native_costs/README.md#euclidean) demonstrate C/C++,
+Cython, and Numba callbacks. See [the design and measured findings](designs/native-cost-kernels.md).
+
+#### API Reference
+
+**`DenseNetworkSimplex(sources, targets, costs)`**
+
+Create a solver instance. The lengths of `sources` and `targets` determine the problem dimensions `n1` and `n2`.
+
+- `sources` is a one-dimensional NumPy array of nonnegative supplies.
+- `targets` is a one-dimensional NumPy array of nonpositive demands.
+- `costs` is a C-contiguous NumPy matrix of shape `(len(sources), len(targets))`.
+
+**Methods:**
+
+- `run(max_iters=0)` → int: Run the solver. Returns a `ProblemType` status.
+- `status()` → int: Get the current solver status.
+- `flow(src, tgt)` → float: Get flow from source `src` to target `tgt` (both zero-based).
+- `flow_matrix()` → tuple of `(rows, cols, values, shape)`. The first three entries are one-dimensional NumPy arrays containing the zero-based source indices, target indices, and values of nonzero flows. `shape` is `(n1, n2)`. Allocate a dense array only if you need one.
+- `objective_value()` → float: Get the optimal transport cost.
+- `potentials()` → list: Get `n1 + n2` node potentials in source-then-target order.
+- `n1()`, `n2()`: Get problem dimensions.
+
+**`ProblemType` enum:**
+
+- `ProblemType.OPTIMAL` - Solver converged to optimal solution
+- `ProblemType.INFEASIBLE` - Problem has no feasible solution
+- `ProblemType.UNBOUNDED` - Problem is unbounded
+- `ProblemType.MAX_ITER_REACHED` - Iteration limit reached (ready to run)
+
+#### Notes
+
+- **Supply/Demand Balance**: Only balanced problems are supported. Total supply must equal total demand. With negative target demands, `sources.sum() + targets.sum()` must be zero.
+- **Array Format**: Input arrays must be C-contiguous and use float64 (NumPy's default).
+- **Input lifetime**: The solver retains its input arrays. Keep them unchanged while using the solver.
+
+## Selecting large C++ tests
+
+Default CTest discovery includes instances smaller than 20K × 40K. The
+following commands register the larger cases and run the 100K × 100K case
+when its saved inputs and reference objective are available.
+
+```sh
+cmake -S . -B build -DFASTEST_OT_ENABLE_LARGE_TESTS=ON
+cmake --build build --target fastestOT_test
+ctest --test-dir build -R 'LargeTests/.*100000x100000' --output-on-failure
+```
+
+## Style
+
+We follow Google's C++ style guide, but deviate in a few ways where reasonable
+
+- We use #pragma once in headers
+- Classes should not have public fields. Use structs for that

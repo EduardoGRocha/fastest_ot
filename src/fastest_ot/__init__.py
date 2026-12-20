@@ -1,0 +1,53 @@
+"""
+fastest_ot: High-performance network simplex solver for optimal transport
+
+This module provides Python bindings to the C++ fastestOT library,
+a clean-sheet implementation of network simplex algorithms optimized
+for dense optimal transport problems.
+
+Example usage:
+    >>> import numpy as np
+    >>> from fastest_ot import DenseNetworkSimplex
+    >>> 
+    >>> # Create a simple problem
+    >>> num_sources, num_targets = 3, 3
+    >>> sources = np.array([1.0, 1.0, 1.0])
+    >>> targets = np.array([-1.0, -1.0, -1.0])
+    >>> costs = np.random.rand(num_sources, num_targets)
+    >>> 
+    >>> # Solve
+    >>> solver = DenseNetworkSimplex(sources, targets, costs)
+    >>> status = solver.run()
+    >>> 
+    >>> # Get results
+    >>> rows, cols, values, shape = solver.flow_matrix()
+    >>> objective = solver.objective_value()
+"""
+
+__version__ = "0.1.0"
+__all__ = ["DenseNetworkSimplex", "ProblemType", "NativeCostKernel", "get_include"]
+
+from pathlib import Path
+
+# Respect installed extensions and explicit PYTHONPATH before a local fallback.
+try:
+    from _fastest_ot import DenseNetworkSimplex, ProblemType
+except ModuleNotFoundError as error:
+    if error.name != "_fastest_ot":
+        raise
+    import sys
+    build_dir = Path(__file__).resolve().parents[2] / "build"
+    if not build_dir.is_dir():
+        raise ImportError("Build fastest_ot first with pip install -e .") from error
+    sys.path.append(str(build_dir))
+    from _fastest_ot import DenseNetworkSimplex, ProblemType
+
+from .native_costs import NativeCostKernel
+
+
+def get_include():
+    """Directory containing fastest_ot/cost_callback.h for native extensions."""
+    installed = Path(__file__).resolve().parent / "include"
+    if installed.is_dir():
+        return str(installed)
+    return str(Path(__file__).resolve().parents[2] / "include")
