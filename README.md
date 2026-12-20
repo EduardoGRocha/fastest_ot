@@ -1,9 +1,10 @@
+`pip install fastest-ot`
+
 # Fastest OT
 
 A humble attempt to be the fastest exact optimal transport solver available.
 
 Maintainer: [Eduardo Rocha](https://www.linkedin.com/in/egrocha/).
-
 See [DESIGN.md](./DESIGN.md) for a detailed walkthrough the design decisions.
 
 ## Why?
