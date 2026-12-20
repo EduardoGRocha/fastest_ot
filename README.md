@@ -1,3 +1,5 @@
+# Fastest OT
+
 A humble attempt to be the fastest exact optimal transport solver available.
 
 Maintainer: [Eduardo Rocha](https://www.linkedin.com/in/egrocha/).
@@ -98,7 +100,7 @@ If you would like to contribute, here is the set of features up for consideratio
 
 A source build needs a C++20 compiler, CMake 3.28.3 or newer, and Python 3.10 or newer with development headers. Install NumPy to run the Python examples and tests.
 
-Clone the [fastestOT repository](https://github.com/EduardoGRocha/fot) and build it with CMake.
+Clone the [fastestOT repository](https://github.com/EduardoGRocha/FastestOT) and build it with CMake.
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build

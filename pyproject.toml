@@ -30,8 +30,8 @@ dev = ["pytest", "numpy"]
 native-examples = ["numba", "Cython>=3.0", "setuptools"]
 
 [project.urls]
-Homepage = "https://github.com/EduardoGRocha/fot"
-Documentation = "https://github.com/EduardoGRocha/fot"
+Homepage = "https://github.com/EduardoGRocha/FastestOT"
+Documentation = "https://github.com/EduardoGRocha/FastestOT"
 
 [tool.scikit-build]
 cmake.version = ">=3.28.3"
