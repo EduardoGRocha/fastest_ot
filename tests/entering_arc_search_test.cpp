@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -79,6 +80,20 @@ TEST(EnteringArcSearchTest, BlocksCoverRowsIncludingPartialTails) {
     next += block.count;
   }
   EXPECT_EQ(next, 260);
+}
+
+TEST(EnteringArcSearchTest, IgnoresNegativeReducedCostWithinTolerance) {
+  // The target potential exceeds the cost by one representable step.
+  const double matrix[] = {1.0};
+  auto costs = CostProvider::FromMatrix(matrix, 1, 1);
+  const double potentials[] = {0.0, std::nextafter(1.0, 2.0)};
+  CostThreadPool pool(1);
+  ParallelEnteringArcSearch<uint16_t, uint32_t, double> search(
+      1, 1, 1, potentials, costs, nullptr, pool);
+
+  const auto enteringArc = search.findEnteringArc();
+
+  EXPECT_FALSE(enteringArc.has_value());
 }
 
 TEST(EnteringArcSearchTest, ReusedResultsDoNotLeakCandidatesIntoLaterSearches) {

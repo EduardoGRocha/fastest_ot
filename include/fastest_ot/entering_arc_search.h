@@ -117,8 +117,8 @@ class ParallelEnteringArcSearch {
             describeBlock(nextBlock_.fetch_add(1, std::memory_order_relaxed));
         prepareCosts(block, scratch);
         auto candidate = scanPreparedBlock(block, scratch);
-        _keepBetter(best, candidate);
         if (candidate.found) {
+          _keepBetter(best, candidate);
           found.store(true, std::memory_order_relaxed);
           break;
         }
