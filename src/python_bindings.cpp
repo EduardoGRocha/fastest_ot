@@ -141,13 +141,13 @@ class PythonSolverImpl : public PythonSolverBase {
 
  public:
   PythonSolverImpl(int numSources, int numTargets, const double* sources,
-                   const double* targets, CostProvider provider)
+                   const double* targets, CostProvider provider, SolverOptions options)
       : numSources_(numSources),
         numTargets_(numTargets),
         lastStatus_(Solver::MAX_ITER_REACHED) {
     Graph graph(static_cast<NodeT>(numSources), static_cast<NodeT>(numTargets));
     solver_ = std::make_unique<Solver>(graph, sources, targets,
-                                       std::move(provider));
+                                       std::move(provider), options);
   }
 
   int run(uint64_t maxIterations) override {
@@ -254,7 +254,7 @@ class PythonSolver {
     return {static_cast<int>(sourceCount), static_cast<int>(targetCount)};
   }
 
-  void _initialize(int numSources, int numTargets, CostProvider provider) {
+  void _initialize(int numSources, int numTargets, CostProvider provider, SolverOptions options) {
     const uint64_t numNodes = static_cast<uint64_t>(numSources) + numTargets;
     const uint64_t numArcs = static_cast<uint64_t>(numSources) * numTargets;
     const uint64_t requiredNodeCount = numNodes + 2;
@@ -269,20 +269,21 @@ class PythonSolver {
         requiredArcCount <= std::numeric_limits<uint32_t>::max()) {
       impl_ = std::make_unique<PythonSolverImpl<uint16_t, uint32_t>>(
           numSources, numTargets, sources_.data(), targets_.data(),
-          std::move(provider));
+          std::move(provider), options);
     } else if (requiredArcCount <= std::numeric_limits<uint32_t>::max()) {
       impl_ = std::make_unique<PythonSolverImpl<uint32_t, uint32_t>>(
           numSources, numTargets, sources_.data(), targets_.data(),
-          std::move(provider));
+          std::move(provider), options);
     } else {
       impl_ = std::make_unique<PythonSolverImpl<uint32_t, uint64_t>>(
           numSources, numTargets, sources_.data(), targets_.data(),
-          std::move(provider));
+          std::move(provider), options);
     }
   }
 
  public:
-  PythonSolver(Vector sources, Vector targets, Matrix costs)
+  PythonSolver(Vector sources, Vector targets, Matrix costs,
+               bool shiftSmallerSide, bool earlyExitZeroFlow)
       : sources_(sources), targets_(targets), costs_(costs) {
     const auto [numSources, numTargets] = _dimensions();
     if (costs.shape(0) != static_cast<size_t>(numSources) ||
@@ -292,10 +293,12 @@ class PythonSolver {
     nb::gil_scoped_release release;
     _initialize(
         numSources, numTargets,
-        CostProvider::FromMatrix(costs_.data(), numSources, numTargets));
+        CostProvider::FromMatrix(costs_.data(), numSources, numTargets),
+        {shiftSmallerSide, earlyExitZeroFlow});
   }
 
-  PythonSolver(Vector sources, Vector targets, const PythonCostKernel& kernel)
+  PythonSolver(Vector sources, Vector targets, const PythonCostKernel& kernel,
+               bool shiftSmallerSide, bool earlyExitZeroFlow)
       : sources_(sources), targets_(targets) {
     const auto [numSources, numTargets] = _dimensions();
     if (const auto expected = kernel.expectedDimensions()) {
@@ -309,7 +312,8 @@ class PythonSolver {
     nb::gil_scoped_release release;
     _initialize(numSources, numTargets,
                 CostProvider::FromKernel(std::move(nativeKernel), numSources,
-                                         numTargets));
+                                         numTargets),
+                {shiftSmallerSide, earlyExitZeroFlow});
   }
 
   int run(uint64_t maxIterations = 0) {
@@ -402,8 +406,9 @@ NB_MODULE(_fastest_ot, m) {
   nb::class_<PythonSolver>(m, "DenseNetworkSimplex")
       .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
                     nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    nb::ndarray<double, nb::shape<-1, -1>, nb::c_contig>>(),
+                    nb::ndarray<double, nb::shape<-1, -1>, nb::c_contig>, bool, bool>(),
            "sources"_a, "targets"_a, "costs"_a,
+           nb::kw_only(), "shift_smaller_side"_a = false, "early_exit_zero_flow"_a = false,
            R"pbdoc(
              Create a solver with dimensions inferred from the supply and demand arrays.
 
@@ -411,15 +416,25 @@ NB_MODULE(_fastest_ot, m) {
                  sources: One-dimensional array of nonnegative supplies.
                  targets: One-dimensional array of nonpositive demands.
                  costs: Row-major matrix of shape (len(sources), len(targets)).
+                 shift_smaller_side: Shift the complement for eligible large subtrees.
+                     Floating-point rounding can change the pivot sequence.
+                 early_exit_zero_flow: Cache cycle paths and stop the ordered
+                     leaving-arc scan at the first eligible zero.
            )pbdoc")
       .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
                     nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    const PythonCostKernel&>(),
+                    const PythonCostKernel&, bool, bool>(),
            "sources"_a, "targets"_a, "kernel"_a, nb::keep_alive<1, 4>(),
+           nb::kw_only(), "shift_smaller_side"_a = false, "early_exit_zero_flow"_a = false,
            R"pbdoc(
              Create a lazy solver using a pre-built cost kernel.
 
-             Accepts kernels returned by build_cost_kernel() or NativeCostKernel.
+             Accepts lazy and sparse kernels. Optional pivot arguments:
+
+                 shift_smaller_side: Shift the complement for eligible large subtrees.
+                     Floating-point rounding can change the pivot sequence.
+                 early_exit_zero_flow: Cache cycle paths and stop the ordered
+                     leaving-arc scan at the first eligible zero.
            )pbdoc")
       .def("run", &PythonSolver::run, "max_iters"_a = 0,
            nb::call_guard<nb::gil_scoped_release>(),

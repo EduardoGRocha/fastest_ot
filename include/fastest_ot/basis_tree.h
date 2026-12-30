@@ -114,13 +114,27 @@ class BasisTree {
 
   [[nodiscard]] NodeType root() const noexcept { return root_; }
 
-  NodeType commonAncestor(NodeType source, NodeType target) {
+  // Child endpoints of the parent arcs, from each endpoint up to (but
+  // excluding) the join. The solver reuses both allocations across pivots.
+  struct CyclePaths {
+    NodeVector source;
+    NodeVector target;
+  };
+
+  NodeType commonAncestor(NodeType source, NodeType target,
+                          CyclePaths* paths = nullptr) const {
+    if (paths) {
+      paths->source.clear();
+      paths->target.clear();
+    }
     auto sourceAncestor = source;
     auto targetAncestor = target;
     while (sourceAncestor != targetAncestor) {
       if (subtreeSize(sourceAncestor) < subtreeSize(targetAncestor)) {
+        if (paths) paths->source.push_back(sourceAncestor);
         sourceAncestor = parent(sourceAncestor);
       } else {
+        if (paths) paths->target.push_back(targetAncestor);
         targetAncestor = parent(targetAncestor);
       }
     }
@@ -193,7 +207,8 @@ class BasisTree {
     NodeType leavingChild;  // Child endpoint of the old parent edge.
   };
 
-  void exchangeEdge(const EdgeExchange& change, NodeType enteringSource) {
+  void exchangeEdge(const EdgeExchange& change, NodeType enteringSource,
+                    const CyclePaths* paths = nullptr) {
     NodeType oldParent, right, last;
     NodeType old_rev_thread = _dfsPrev(change.leavingChild);
     NodeType old_succ_num = _subtreeSize(change.leavingChild);
@@ -304,6 +319,18 @@ class BasisTree {
            ancestor = _parent(ancestor)) {
         _subtreeLast(ancestor) = _subtreeLast(change.leavingChild);
       }
+    }
+
+    // Only the ancestors above the cut change size on the detached side.
+    if (paths) {
+      const bool fromSource = change.attachChild == enteringSource;
+      const auto& grow = fromSource ? paths->target : paths->source;
+      const auto& shrink = fromSource ? paths->source : paths->target;
+      for (const auto id : grow) _subtreeSize(id) += old_succ_num;
+      auto cut = std::find(shrink.begin(), shrink.end(), change.leavingChild);
+      assert(cut != shrink.end());
+      for (++cut; cut != shrink.end(); ++cut) _subtreeSize(*cut) -= old_succ_num;
+      return;
     }
 
     // Add the moved subtree's size on the new path to the join.

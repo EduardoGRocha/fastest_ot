@@ -4,6 +4,7 @@ Test suite for fastest_ot Python bindings
 """
 
 import numpy as np
+import pytest
 
 import _fastest_ot
 from fastest_ot import DenseNetworkSimplex, ProblemType, build_cost_kernel
@@ -34,6 +35,50 @@ def assert_optimal(solver, flows, costs):
     assert np.all(reduced_costs >= -1e-10)
     np.testing.assert_allclose(reduced_costs[flows > 1e-10], 0, atol=1e-10)
     np.testing.assert_allclose(solver.objective_value(), np.sum(flows * costs), atol=1e-10)
+
+
+def test_optional_pivots_solve_degenerate_problems():
+    rng = np.random.default_rng(42)
+    for size in (7, 19, 53):
+        costs = rng.integers(0, 5, (size, size)).astype(float)
+        weights = np.ones(size)
+        weights[::5] = 0
+        baseline = DenseNetworkSimplex(weights, -weights, costs)
+        assert baseline.run(10000) == ProblemType.OPTIMAL.value
+        reference = baseline.objective_value()
+
+        for shift, early in ((False, True), (True, False), (True, True)):
+            solver = DenseNetworkSimplex(
+                weights, -weights, costs,
+                shift_smaller_side=shift, early_exit_zero_flow=early,
+            )
+            assert solver.run(10000) == ProblemType.OPTIMAL.value
+            flows = dense_test_flow(solver, costs.shape)
+            assert_optimal(solver, flows, costs)
+            # Parallel pricing can select different optimal bases on tied costs.
+            np.testing.assert_array_equal(flows.sum(axis=0), weights)
+            np.testing.assert_array_equal(flows.sum(axis=1), weights)
+            assert solver.objective_value() == reference
+
+
+@pytest.mark.parametrize("scale", [1., 1e5])
+def test_optional_pivots_with_fractional_demands(scale):
+    rng = np.random.default_rng(26)
+    sources = np.array([.5, 1.5, 1., 2.])
+    targets = np.array([-1., -.25, -.75, -1.5, -1.5])
+    x = scale * rng.random((4, 2))
+    y = scale * rng.random((5, 2))
+    costs = np.linalg.norm(x[:, None] - y, axis=2)
+    kernel = build_cost_kernel(x, y, metric="euclidean")
+
+    solver = DenseNetworkSimplex(
+        sources, targets, kernel, shift_smaller_side=True, early_exit_zero_flow=True,
+    )
+    assert solver.run(1000) == ProblemType.OPTIMAL.value
+    flows = dense_test_flow(solver, costs.shape)
+    np.testing.assert_allclose(flows.sum(axis=1), sources)
+    np.testing.assert_allclose(flows.sum(axis=0), -targets)
+    assert_optimal(solver, flows, costs)
 
 
 def test_basic_solve():
