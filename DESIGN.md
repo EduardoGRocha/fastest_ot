@@ -86,6 +86,9 @@ Besides the performance improvements, which were the main focus, we also introdu
 - A comprehensive benchmark and test suite in C++
 - The C++ code is linked against other libraries to enable performance and correctness comparisons
 
+See the [100K branch comparison](designs/100k-branch-benchmarks.md) for pivot
+counts and phase timings with equal and fractional weights.
+
 ### What we should still try
 
 See [network simplex ideas](designs/network-simplex-ideas.md) for a cycle-length

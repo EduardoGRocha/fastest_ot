@@ -33,6 +33,9 @@ and potential updates.
 
 ## Zero-flow pivots
 
+The early exit and smaller-side shift are experimental. Enable either option
+independently when constructing the solver.
+
 A zero step skips cycle augmentation. The basis still changes, so exchange the
 tree edges, update membership and shift potentials as usual.
 

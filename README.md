@@ -35,8 +35,8 @@ minimum-cost flow. Its [parallel AVX2 loop](https://github.com/gokcehan/pns/blob
 gathers the two endpoint potentials for each arc. For dense transport, FastestOT
 can hold one source potential constant and read consecutive target potentials.
 A persistent pool shares the search and stops assigning blocks once a worker
-finds an improving arc. Workers advance through blocks independently. CSR pricing still gathers
-target potentials for the stored routes.
+finds an improving arc. CSR pricing still gathers target potentials for the
+stored routes.
 
 ## What?
 
@@ -282,8 +282,9 @@ routes cannot carry the required mass. The solver stores costs in CSR, skips
 empty rows, and packs target potentials in CSR order for the dense SIMD scan.
 Arc IDs and index limits are the same as in the dense solver.
 
-### Optional solver settings
+### Solver settings
 
+The two experimental pivot options are independent and disabled by default.
 Pass these keyword arguments to the solver constructor. C++ callers can
 supply the corresponding `SolverOptions` as the final constructor argument.
 
