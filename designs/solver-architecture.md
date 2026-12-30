@@ -33,6 +33,9 @@ and potential updates.
 
 ## Zero-flow pivots
 
+The early exit and smaller-side shift are experimental. Enable either option
+independently when constructing the solver.
+
 A zero step skips cycle augmentation. The basis still changes, so exchange the
 tree edges, update membership and shift potentials as usual.
 
@@ -65,7 +68,13 @@ the error reports both totals.
 
 Sized wrappers check matrix and coordinate lengths, iteration budgets, and
 dimension arithmetic. Raw-pointer callers provide the required buffer lengths
-and keep the buffers alive. Supply either a dense cost matrix or a cost kernel.
+and keep the buffers alive.
+
+CSR kernels own their row offsets, sorted column indices and costs. Missing
+arcs are forbidden and stored zeros remain eligible. A CSR row is a pricing
+block. Its immutable costs are contiguous. Workers gather the current target
+potentials and mask tree arcs by their offsets in that row. Dense solvers
+retain direct row-major indexing.
 
 ## Tests
 
