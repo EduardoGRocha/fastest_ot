@@ -31,6 +31,32 @@ Pricing uses SIMD reduced-cost scans over row-bounded blocks. The scan cursor
 carries forward between searches, and a persistent worker pool runs pricing
 and potential updates.
 
+## Zero-flow pivots
+
+A zero step skips cycle augmentation. The basis still changes, so exchange the
+tree edges, update membership and shift potentials as usual.
+
+With `early_exit_zero_flow=True`, save the two parent paths while finding
+the join. Check eligible arcs from the join down
+to the target and then from the source up to the join. Keep the first minimum
+in this order. This preserves the former tie rule and lets the scan stop at
+an exact zero because the transport model has zero lower bounds. Reuse the
+paths for flow changes and subtree-size repair before the next pivot.
+
+See [Cunningham’s leaving rule in Trick’s notes, p. 52](https://fac-mtrick02.tepper.cmu.edu/blog/wp-content/uploads/2010/11/notes.pdf#page=52)
+for the ordering. The early stop uses the flow lower bound.
+
+## Shifting the smaller side
+
+By default the detached subtree receives the potential change. Setting
+`shift_smaller_side=True` allows the complement, including the artificial
+root, to receive the opposite change when it contains fewer nodes. Both
+choices give the same potential differences in exact arithmetic. The solver
+keeps the original direction for shifts larger than the maximum cost bound
+plus one to limit cancellation during artificial pivots. Rounding can still
+change the pivot sequence. Both options default to false and are independent.
+C++ callers pass `SolverOptions` as the final constructor argument.
+
 ## Input and ownership contracts
 
 The solver accepts finite, nonnegative source weights and finite, nonpositive

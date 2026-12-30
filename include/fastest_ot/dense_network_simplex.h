@@ -59,6 +59,11 @@
 
 namespace fastest_ot {
 
+struct SolverOptions {
+  bool shiftSmallerSide = false;
+  bool earlyExitZeroFlow = false;
+};
+
 // Primal network simplex specialized for balanced, dense, uncapacitated OT.
 // GR remains a source/target-count adapter for existing C++ callers; internal
 // operations use DenseBipartiteLayout and never dispatch through graph methods.
@@ -133,22 +138,26 @@ class DenseNetworkSimplex {
    *                  The caller keeps its storage alive for the solver.
    */
   DenseNetworkSimplex(const GR graph, const double* sources,
-                      const double* targets, const double* costs)
+                      const double* targets, const double* costs,
+                      SolverOptions options = {})
       : DenseNetworkSimplex(graph, sources, targets,
                             CostProvider::FromMatrix(costs, graph._n1,
-                                                     graph._n2)) {}
+                                                     graph._n2), options) {}
 
   /** Construct a lazy solver with shared ownership of the cost kernel. */
   DenseNetworkSimplex(const GR graph, const double* sources,
-                      const double* targets, std::shared_ptr<CostKernel> kernel)
+                      const double* targets, std::shared_ptr<CostKernel> kernel,
+                      SolverOptions options = {})
       : DenseNetworkSimplex(graph, sources, targets,
                             CostProvider::FromKernel(std::move(kernel),
-                                                     graph._n1, graph._n2)) {}
+                                                     graph._n1, graph._n2), options) {}
 
   DenseNetworkSimplex(const GR graph, const double* sources,
-                      const double* targets, CostProvider provider)
+                      const double* targets, CostProvider provider,
+                      SolverOptions options = {})
       : layout_(graph._n1, graph._n2),
-        costProvider_(std::move(provider)) {
+        costProvider_(std::move(provider)),
+        options_(options) {
     if (costProvider_.numSources() != layout_.numSources() ||
         costProvider_.numTargets() != layout_.numTargets()) {
       throw std::invalid_argument(
@@ -212,6 +221,7 @@ class DenseNetworkSimplex {
 
   // Parameters of the problem
   CostProvider costProvider_;
+  const SolverOptions options_;
   std::optional<CostType> maxCost_{std::nullopt};
 
   // Solver status: tracks construction success and convergence state.
@@ -237,6 +247,8 @@ class DenseNetworkSimplex {
   TreeArcIndex<ArcsType> arcIndex_{};
 
   BasisTreeType basisTree_{};
+  typename BasisTreeType::CyclePaths cyclePaths_;
+
   struct EnteringArc {
     ArcsType id;
     NodeEndpoints endpoints;
@@ -513,11 +525,13 @@ class DenseNetworkSimplex {
   // The only owner of the basis-update sequence, shared by initialization and
   // normal iterations. Physical endpoints are decoded once for the whole pivot.
   bool _performPivot(ArcsType enteringId) {
+    auto* paths = options_.earlyExitZeroFlow ? &cyclePaths_ : nullptr;
     PivotPlan plan{{enteringId, _arcEndpoints(enteringId)}};
     {
       AggTimer timer(JOIN);
       plan.exchange.join = basisTree_.commonAncestor(
-          plan.entering.endpoints.sourceNode, plan.entering.endpoints.targetNode);
+          plan.entering.endpoints.sourceNode, plan.entering.endpoints.targetNode,
+          paths);
     }
     {
       AggTimer timer(LEAVING);
@@ -532,7 +546,8 @@ class DenseNetworkSimplex {
 
     {
       AggTimer timer(TREE);
-      basisTree_.exchangeEdge(plan.exchange, plan.entering.endpoints.sourceNode);
+      basisTree_.exchangeEdge(plan.exchange, plan.entering.endpoints.sourceNode,
+                              paths);
     }
     {
       AggTimer timer(POTENTIAL);
@@ -543,45 +558,60 @@ class DenseNetworkSimplex {
     return true;
   }
 
-  // Find the leaving arc of the cycle and returns true if the
-  // leaving arc is not the same as the entering arc
   void _selectLeavingArc(PivotPlan& plan) {
-    // Initialize first and second nodes according to the direction
-    // of the cycle
     auto [first, second]{plan.entering.endpoints};
     plan.amount = INF_FLOW;
-    char result = 0;
-    FlowType d;
-    ArcsType e;
-
-    // Search the cycle along the path form the first node to the root
-    basisTree_.traversePath(first, plan.exchange.join, [&](const auto& node) {
-      e = node.parentArc();
-      d = node.parentArcPointsUp() ? _getFlow(e) : INF_FLOW;
-      if (d < plan.amount) {
-        plan.amount = d;
-        plan.exchange.leavingChild = node.id;
-        result = 1;
-      }
-    });
-    // Search the cycle along the path form the second node to the root
-    basisTree_.traversePath(second, plan.exchange.join, [&](const auto& node) {
-      e = node.parentArc();
-      d = node.parentArcPointsUp() ? INF_FLOW : _getFlow(e);
-      if (d <= plan.amount) {
-        plan.amount = d;
-        plan.exchange.leavingChild = node.id;
-        result = 2;
-      }
-    });
-
-    if (result == 1) {
-      plan.exchange.attachChild = first;
-      plan.exchange.newParent = second;
+    bool fromSource = false;
+    if (options_.earlyExitZeroFlow) {
+      fromSource = _scanCachedCycle(plan);
     } else {
-      plan.exchange.attachChild = second;
-      plan.exchange.newParent = first;
+      basisTree_.traversePath(first, plan.exchange.join, [&](const auto& node) {
+        if (!node.parentArcPointsUp()) return;
+        const auto flow = _getFlow(node.parentArc());
+        if (flow < plan.amount) {
+          plan.amount = flow;
+          plan.exchange.leavingChild = node.id;
+          fromSource = true;
+        }
+      });
+      basisTree_.traversePath(second, plan.exchange.join, [&](const auto& node) {
+        if (node.parentArcPointsUp()) return;
+        const auto flow = _getFlow(node.parentArc());
+        if (flow <= plan.amount) {
+          plan.amount = flow;
+          plan.exchange.leavingChild = node.id;
+          fromSource = false;
+        }
+      });
     }
+    plan.exchange.attachChild = fromSource ? first : second;
+    plan.exchange.newParent = fromSource ? second : first;
+  }
+
+  bool _scanCachedCycle(PivotPlan& plan) const {
+    // Cunningham tie order: from the join down to the target, then from
+    // the source up to the join. This is equivalent to taking the last
+    // minimum on the target path and the first on the source path.
+    const auto scan = [&](auto it, auto end, bool pointsUp) {
+      for (; it != end; ++it) {
+        const auto node = *it;
+        if (basisTree_.parentArcPointsUp(node) != pointsUp) continue;
+        const auto flow = _getFlow(basisTree_.parentArc(node));
+        if (flow < plan.amount) {
+          plan.amount = flow;
+          plan.exchange.leavingChild = node;
+          // All lower bounds are zero. No later arc can beat this one.
+          if (flow == 0) break;
+        }
+      }
+    };
+    scan(cyclePaths_.target.rbegin(), cyclePaths_.target.rend(), false);
+    const auto targetMinimum = plan.amount;
+    if (targetMinimum > 0) {
+      scan(cyclePaths_.source.begin(), cyclePaths_.source.end(), true);
+    }
+
+    return plan.amount < targetMinimum;
   }
 
   // Augment flows only. Tree membership is updated separately.
@@ -590,13 +620,24 @@ class DenseNetworkSimplex {
     if (plan.amount > 0) {
       FlowType val = plan.amount;
       _addFlow(plan.entering.id, val);
-      const auto [src, tgt]{plan.entering.endpoints};
-      basisTree_.traversePath(src, plan.exchange.join, [&](const auto& node) {
-        _addFlow(node.parentArc(), node.parentArcPointsUp() ? -val : val);
-      });
-      basisTree_.traversePath(tgt, plan.exchange.join, [&](const auto& node) {
-        _addFlow(node.parentArc(), node.parentArcPointsUp() ? val : -val);
-      });
+      if (!options_.earlyExitZeroFlow) {
+        const auto [src, tgt]{plan.entering.endpoints};
+        basisTree_.traversePath(src, plan.exchange.join, [&](const auto& node) {
+          _addFlow(node.parentArc(), node.parentArcPointsUp() ? -val : val);
+        });
+        basisTree_.traversePath(tgt, plan.exchange.join, [&](const auto& node) {
+          _addFlow(node.parentArc(), node.parentArcPointsUp() ? val : -val);
+        });
+        return;
+      }
+      for (auto node : cyclePaths_.source) {
+        _addFlow(basisTree_.parentArc(node),
+                 basisTree_.parentArcPointsUp(node) ? -val : val);
+      }
+      for (auto node : cyclePaths_.target) {
+        _addFlow(basisTree_.parentArc(node),
+                 basisTree_.parentArcPointsUp(node) ? val : -val);
+      }
     }
   }
 
@@ -622,14 +663,24 @@ class DenseNetworkSimplex {
                          ? potentialDelta - cost
                          : potentialDelta + cost;
     const auto root = plan.exchange.attachChild;
+    const uint64_t size = basisTree_.subtreeSize(root);
+    const uint64_t total = static_cast<uint64_t>(layout_.nodeCount()) + 1;
+    // Large artificial-arc shifts can erase significant digits in real costs.
+    const bool opposite = options_.shiftSmallerSide && size > total / 2 &&
+                          maxCost_ && std::abs(sigma) <= *maxCost_ + 1;
+    const auto after = basisTree_.dfsNext(basisTree_.subtreeLast(root));
+    const auto begin = opposite ? after : root;
+    const auto end = opposite ? root : after;
+    const uint64_t subtreeSize = opposite ? total - size : size;
+    if (opposite) sigma = -sigma;
     const auto addPotential = [&](const auto& node) { potentials_[node.id] += sigma; };
-    const uint64_t subtreeSize = basisTree_.subtreeSize(root);
+
     const uint64_t maxRanges =
         std::min<uint64_t>(static_cast<uint64_t>(threadPool_.numThreads()) * 2,
                            subtreeSize / kPotentialRangeSize);
     if (subtreeSize >= kMinParallelPotentialNodes && maxRanges > 1) {
       const auto produceRanges = [&](auto publish) {
-        basisTree_.traverseRanges(root, subtreeSize, kPotentialRangeSize,
+        basisTree_.traverseRanges(begin, subtreeSize, kPotentialRangeSize,
                                   kPotentialRangeSize / 4, publish);
       };
       const auto applyRange = [&](const PotentialRange& range) {
@@ -639,7 +690,7 @@ class DenseNetworkSimplex {
           static_cast<uint32_t>(maxRanges - 1), produceRanges, applyRange);
       return;
     }
-    basisTree_.traverseSubtree(root, addPotential);
+    basisTree_.traverseSubtree(begin, end, addPotential);
   }
 
   // Heuristic initial pivots
