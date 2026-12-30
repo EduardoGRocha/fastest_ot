@@ -62,6 +62,7 @@ namespace fastest_ot {
 struct SolverOptions {
   bool shiftSmallerSide = false;
   bool earlyExitZeroFlow = false;
+  std::optional<uint32_t> sparsePricingMultiplier = std::nullopt;
 };
 
 // Primal network simplex specialized for balanced, dense, uncapacitated OT.
@@ -163,6 +164,12 @@ class DenseNetworkSimplex {
       throw std::invalid_argument(
           "cost dimensions must match source/target counts");
     }
+    if (options_.sparsePricingMultiplier) {
+      if (!costProvider_.sparse())
+        throw std::invalid_argument("sparse_pricing_multiplier requires CSR costs");
+      if (*options_.sparsePricingMultiplier == 0)
+        throw std::invalid_argument("sparse_pricing_multiplier must be positive");
+    }
     if (!sources || !targets) {
       throw std::invalid_argument("source and target buffers must not be null");
     }
@@ -200,7 +207,8 @@ class DenseNetworkSimplex {
 
     enteringArcSearch_.emplace(layout_.numSources(), layout_.numTargets(),
                                realArcCount_, potentials_.data(), costProvider_,
-                               &arcIndex_, threadPool_);
+                               &arcIndex_, threadPool_,
+                               options_.sparsePricingMultiplier);
     // Preserve the existing initial cursor choice for lazy costs.
     if (costProvider_.needsScratch())
       enteringArcSearch_->resetSearch(lastWarmStartArc);

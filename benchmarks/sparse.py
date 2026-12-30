@@ -109,7 +109,9 @@ def large_case(args):
         targets = -demands
         start = perf_counter()
         kernel = fot.build_sparse_cost_kernel(costs)
-        solver = fot.DenseNetworkSimplex(weights, targets, kernel)
+        solver = fot.DenseNetworkSimplex(
+            weights, targets, kernel, sparse_pricing_multiplier=args.multiplier,
+        )
         ready = perf_counter()
         warm = solver.pivot_count()
         print(f"Setup {ready - start:.4f} s, warm-start pivots {warm}", flush=True)
@@ -139,6 +141,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dense-only", action="store_true")
     mode.add_argument("--large", choices=("csr", "pot"), help="one sparse 100K solve")
+    parser.add_argument("--multiplier", type=int, help="pricing multiplier for --large csr")
     parser.add_argument("--degree", type=int, default=8)
     parser.add_argument("--banded", action="store_true")
     parser.add_argument("--runs", type=int, default=5)
