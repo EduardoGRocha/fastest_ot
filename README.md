@@ -29,6 +29,15 @@ Scanning through the code, I identified the following flaws in the current POT i
 - Limited SIMD and multi-thread support
 - Lack of C++ tests and benchmarks (one needs to use the Python bindings to run them)
 
+Gökçehan Kara’s [parallel network simplex solver](https://github.com/gokcehan/pns)
+already uses block pricing, OpenMP reductions and SIMD scans for general
+minimum-cost flow. Its [parallel AVX2 loop](https://github.com/gokcehan/pns/blob/main/pns.cpp#L314-L322)
+gathers the two endpoint potentials for each arc. For dense transport, FastestOT
+can hold one source potential constant and read consecutive target potentials.
+A persistent pool shares the search and stops assigning blocks once a worker
+finds an improving arc. Workers advance through blocks independently. CSR pricing still gathers
+target potentials for the stored routes.
+
 ## What?
 
 FastestOT solves balanced, uncapacitated transport with a dense matrix, a lazy
@@ -88,6 +97,9 @@ If you would like to contribute, here is the set of features up for consideratio
 - [ ] Provide functionality to compact the cost matrix to remove nodes with zero supply/demand
 - [ ] Provide functionality for warm start
 - [x] Support sparse cost matrices
+- [ ] Add progress callbacks and a `verify_solution()` helper
+- [ ] Evaluate adaptive pricing, candidate lists, Devex, steepest edge and cycle-length scoring
+- [ ] Explore route capacities, lower bounds and general flow networks
 - [ ] Implement integer/float costs and flows
 - [ ] Add the Leq/Geq solvers for unbalanced problems (these were also broken in the original implementation)
 
@@ -268,9 +280,28 @@ if solver.run() == ProblemType.OPTIMAL.value:
 Even balanced weights can give `ProblemType.INFEASIBLE.value` if the allowed
 routes cannot carry the required mass. The solver stores costs in CSR, skips
 empty rows, and packs target potentials in CSR order for the dense SIMD scan.
-Pricing compares at least `max(10, floor(sqrt(nnz)))` stored routes before
-choosing a pivot, finishing the current row or stopping after a full pass.
 Arc IDs and index limits are the same as in the dense solver.
+
+### Optional solver settings
+
+Pass these keyword arguments to the solver constructor. C++ callers can
+supply the corresponding `SolverOptions` as the final constructor argument.
+
+| Python keyword | C++ field | Default | Effect |
+|---|---|---|---|
+| `early_exit_zero_flow` | `earlyExitZeroFlow` | `False` | Cache the two cycle paths. Stop the leaving-arc search at the first zero in tie order. |
+| `shift_smaller_side` | `shiftSmallerSide` | `False` | Apply an opposite shift to the smaller complement when the shift is within the cost guard. Rounding can affect convergence. |
+| `sparse_pricing_multiplier` | `sparsePricingMultiplier` | `None` | Positive integer for CSR pricing. Larger values search more routes before accepting an improving arc. |
+
+For CSR the combined pricing target is the multiplier times
+`max(10, floor(sqrt(nnz)))`. The default multiplier is 4 with multiple workers
+and 1 with a single worker. Workers finish whole rows, so the count can vary.
+If no candidate qualifies, the search continues until it checks all routes.
+For example, pass `sparse_pricing_multiplier=16` to try a wider search.
+
+See the [network simplex roadmap](designs/network-simplex-ideas.md) for
+planned experiments and the [pivot rules](designs/solver-architecture.md#zero-flow-pivots)
+for the leaving-arc tie order.
 
 **`build_cost_kernel(source_coords, target_coords, metric="euclidean")`**
 

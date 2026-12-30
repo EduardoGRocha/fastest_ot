@@ -88,8 +88,16 @@ Besides the performance improvements, which were the main focus, we also introdu
 
 ### What we should still try
 
+See [network simplex ideas](designs/network-simplex-ideas.md) for a cycle-length
+pricing experiment, callbacks, solution checks, adaptive pricing, warm starts,
+capacities, lower bounds and general flow networks.
+
 The underlying algorithm is a simplex method for which a lot of research was devoted. It is already quite efficient, requiring very few iterations compared to the number of arcs. Therefore, after much attempt, I am convinced that any improvements should come from improving the implementation.
 
+- Look into Gökçehan Kara’s [parallel network simplex implementation (PNS)](https://github.com/gokcehan/pns). Compare his
+  [pricing experiments](https://doi.org/10.1002/cpe.6659) with the same
+  stored routes, worker count and block budget. Measure time per priced arc,
+  synchronization time and total pivots separately.
 - Pad the cost matrix such that rows are multiples of 64
   - Avoid masked loads, avoids unaligned loads and makes it easier to compute src/tgt indices given an arc's index
 - Use floats to store the costs
