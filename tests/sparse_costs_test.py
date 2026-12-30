@@ -47,7 +47,8 @@ def test_sparse_input_validation():
                             build_sparse_cost_kernel(sp.csr_matrix((2, 3))))
 
 
-def test_sparse_rectangular_transport_matches_dense_with_expensive_holes():
+@pytest.mark.parametrize("multiplier", [None, 1, 16, 1000000])
+def test_sparse_rectangular_transport_matches_dense_with_expensive_holes(multiplier):
     # The generated flow is feasible by construction. Integer costs bound
     # the price of any feasible plan below the penalty for one missing arc.
     rng = np.random.default_rng(42)
@@ -61,7 +62,10 @@ def test_sparse_rectangular_transport_matches_dense_with_expensive_holes():
     dense = np.where(graph, costs, 30 * len(rows) + 1.)
 
     reference = DenseNetworkSimplex(sources, targets, dense)
-    solver = DenseNetworkSimplex(sources, targets, build_sparse_cost_kernel(sparse))
+    solver = DenseNetworkSimplex(
+        sources, targets, build_sparse_cost_kernel(sparse),
+        sparse_pricing_multiplier=multiplier,
+    )
     assert reference.run(100000) == solver.run(100000) == ProblemType.OPTIMAL.value
     assert solver.objective_value() == pytest.approx(reference.objective_value())
     i, j, flow, shape = solver.flow_matrix()
@@ -82,3 +86,13 @@ def test_pivot_count_includes_warm_start_and_resumes():
     total = solver.pivot_count()
     assert solver.run(1) == ProblemType.OPTIMAL.value
     assert solver.pivot_count() == total
+
+
+def test_invalid_pricing_multiplier():
+    weights = np.ones(2)
+    costs = np.eye(2)
+    kernel = build_sparse_cost_kernel(sp.csr_matrix(costs))
+    with pytest.raises(ValueError, match="positive"):
+        DenseNetworkSimplex(weights, -weights, kernel, sparse_pricing_multiplier=0)
+    with pytest.raises(ValueError, match="CSR"):
+        DenseNetworkSimplex(weights, -weights, costs, sparse_pricing_multiplier=4)

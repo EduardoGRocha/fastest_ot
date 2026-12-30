@@ -59,7 +59,8 @@ class ParallelEnteringArcSearch {
                             ArcsType realArcCount, const Cost* potentials,
                             const CostProvider& costs,
                             const TreeArcIndex<ArcsType>* treeArcs,
-                            CostThreadPool& pool)
+                            CostThreadPool& pool,
+                            std::optional<uint32_t> sparsePricingMultiplier = std::nullopt)
       : numRows_(numRows),
         numColumns_(numColumns),
         realArcCount_(realArcCount),
@@ -78,15 +79,14 @@ class ParallelEnteringArcSearch {
       }
       // POT's block search counts stored arcs, including basic arcs. Finish
       // the current row so a single SIMD scan never crosses source nodes.
-      // When pricing in parallel, target a ~4x wider combined window split
-      // across workers so each pivot evaluates more candidates without stalling.
-      const uint64_t singleBudget = std::max<uint64_t>(
+      // Split the combined target across workers, rounding to whole rows.
+      const uint64_t base = std::max<uint64_t>(
           10, static_cast<uint64_t>(
                   std::sqrt(static_cast<double>(sparse->storedCount()))));
-      sparseBudget_ =
-          pool_.numThreads() > 1
-              ? std::max<uint64_t>(10, (4 * singleBudget) / pool_.numThreads())
-              : singleBudget;
+      const uint64_t multiplier =
+          sparsePricingMultiplier.value_or(pool_.numThreads() > 1 ? 4 : 1);
+      const uint64_t budget = multiplier * base;
+      sparseBudget_ = std::max<uint64_t>(10, budget / pool_.numThreads());
       blockCount_ = sparseRows_.size();
       if (blockCount_ > 0) {
         const uint64_t avgRow = std::max<uint64_t>(

@@ -283,7 +283,8 @@ class PythonSolver {
 
  public:
   PythonSolver(Vector sources, Vector targets, Matrix costs,
-               bool shiftSmallerSide, bool earlyExitZeroFlow)
+               bool shiftSmallerSide, bool earlyExitZeroFlow,
+               std::optional<uint32_t> sparsePricingMultiplier)
       : sources_(sources), targets_(targets), costs_(costs) {
     const auto [numSources, numTargets] = _dimensions();
     if (costs.shape(0) != static_cast<size_t>(numSources) ||
@@ -294,11 +295,12 @@ class PythonSolver {
     _initialize(
         numSources, numTargets,
         CostProvider::FromMatrix(costs_.data(), numSources, numTargets),
-        {shiftSmallerSide, earlyExitZeroFlow});
+        {shiftSmallerSide, earlyExitZeroFlow, sparsePricingMultiplier});
   }
 
   PythonSolver(Vector sources, Vector targets, const PythonCostKernel& kernel,
-               bool shiftSmallerSide, bool earlyExitZeroFlow)
+               bool shiftSmallerSide, bool earlyExitZeroFlow,
+               std::optional<uint32_t> sparsePricingMultiplier)
       : sources_(sources), targets_(targets) {
     const auto [numSources, numTargets] = _dimensions();
     if (const auto expected = kernel.expectedDimensions()) {
@@ -313,7 +315,7 @@ class PythonSolver {
     _initialize(numSources, numTargets,
                 CostProvider::FromKernel(std::move(nativeKernel), numSources,
                                          numTargets),
-                {shiftSmallerSide, earlyExitZeroFlow});
+                {shiftSmallerSide, earlyExitZeroFlow, sparsePricingMultiplier});
   }
 
   int run(uint64_t maxIterations = 0) {
@@ -406,9 +408,11 @@ NB_MODULE(_fastest_ot, m) {
   nb::class_<PythonSolver>(m, "DenseNetworkSimplex")
       .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
                     nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    nb::ndarray<double, nb::shape<-1, -1>, nb::c_contig>, bool, bool>(),
+                    nb::ndarray<double, nb::shape<-1, -1>, nb::c_contig>, bool, bool,
+                    std::optional<uint32_t>>(),
            "sources"_a, "targets"_a, "costs"_a,
-           nb::kw_only(), "shift_smaller_side"_a = false, "early_exit_zero_flow"_a = false,
+           nb::kw_only(), "shift_smaller_side"_a = false,
+           "early_exit_zero_flow"_a = false, "sparse_pricing_multiplier"_a = nb::none(),
            R"pbdoc(
              Create a solver with dimensions inferred from the supply and demand arrays.
 
@@ -423,13 +427,19 @@ NB_MODULE(_fastest_ot, m) {
            )pbdoc")
       .def(nb::init<nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
                     nb::ndarray<double, nb::shape<-1>, nb::c_contig>,
-                    const PythonCostKernel&, bool, bool>(),
+                    const PythonCostKernel&, bool, bool,
+                    std::optional<uint32_t>>(),
            "sources"_a, "targets"_a, "kernel"_a, nb::keep_alive<1, 4>(),
-           nb::kw_only(), "shift_smaller_side"_a = false, "early_exit_zero_flow"_a = false,
+           nb::kw_only(), "shift_smaller_side"_a = false,
+           "early_exit_zero_flow"_a = false, "sparse_pricing_multiplier"_a = nb::none(),
            R"pbdoc(
              Create a lazy solver using a pre-built cost kernel.
 
-             Accepts lazy and sparse kernels. Optional pivot arguments:
+             For CSR costs, sparse_pricing_multiplier scales the combined
+             target number of stored arcs checked before accepting a candidate.
+             The default is 4 in parallel and 1 on a single thread.
+
+             Optional pivot arguments:
 
                  shift_smaller_side: Shift the complement for eligible large subtrees.
                      Floating-point rounding can change the pivot sequence.
