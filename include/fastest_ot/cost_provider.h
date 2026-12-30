@@ -10,6 +10,7 @@
 
 #include "costs.h"
 #include "dense_bipartite_layout.h"
+#include "sparse_costs.h"
 #include "timers.h"
 
 namespace fastest_ot {
@@ -34,6 +35,10 @@ class CostProvider {
   [[nodiscard]] uint64_t numSources() const noexcept { return numSources_; }
   [[nodiscard]] uint64_t numTargets() const noexcept { return numTargets_; }
   [[nodiscard]] bool needsScratch() const noexcept { return !matrix_; }
+
+  [[nodiscard]] const SparseCostKernel* sparse() const noexcept {
+    return sparse_;
+  }
 
   [[nodiscard]] double arcCost(uint64_t arc) const {
     if (matrix_) return matrix_[arc];
@@ -63,7 +68,9 @@ class CostProvider {
       : numSources_(sources),
         numTargets_(targets),
         matrix_(matrix),
-        kernel_(std::move(kernel)) {
+        kernel_(std::move(kernel)),
+        sparse_(dynamic_cast<const SparseCostKernel*>(kernel_.get())) {
+    if (sparse_) sparse_->checkShape(sources, targets);
     if (!sources || !targets) {
       throw std::invalid_argument("source and target counts must be positive");
     }
@@ -76,6 +83,7 @@ class CostProvider {
   uint64_t numTargets_;
   const double* matrix_;
   std::shared_ptr<CostKernel> kernel_;
+  const SparseCostKernel* sparse_;
 };
 
 }  // namespace fastest_ot

@@ -121,6 +121,7 @@ class PythonSolverBase {
       nb::ndarray<double, nb::shape<-1>, nb::c_contig> output) = 0;
   virtual nb::tuple flowMatrix() const = 0;
   virtual std::vector<double> potentials() const = 0;
+  virtual uint64_t pivotCount() const = 0;
   virtual double objectiveValue() const = 0;
   virtual int numSources() const = 0;
   virtual int numTargets() const = 0;
@@ -211,6 +212,7 @@ class PythonSolverImpl : public PythonSolverBase {
     return result;
   }
 
+  uint64_t pivotCount() const override { return solver_->pivotCount(); }
   double objectiveValue() const override { return solver_->totalCost(); }
 
   int numSources() const override { return numSources_; }
@@ -335,6 +337,10 @@ class PythonSolver {
     auto lock = _lock();
     return impl_->potentials();
   }
+  uint64_t pivotCount() const {
+    auto lock = _lock();
+    return impl_->pivotCount();
+  }
   double objectiveValue() const {
     auto lock = _lock();
     return impl_->objectiveValue();
@@ -369,6 +375,18 @@ NB_MODULE(_fastest_ot, m) {
       .def(nb::init<uintptr_t, std::optional<double>, uintptr_t, nb::object>(),
            "address"_a, "max_cost"_a.none(), "user_data"_a = 0,
            "owners"_a = nb::tuple());
+
+  using Indices = nb::ndarray<const int64_t, nb::shape<-1>, nb::c_contig>;
+  using Values = nb::ndarray<const double, nb::shape<-1>, nb::c_contig>;
+  m.def("_build_csr_kernel", [](size_t rows, size_t cols, Indices offsets,
+                                Indices indices, Values values) {
+    nb::gil_scoped_release release;
+    auto kernel = std::make_shared<SparseCostKernel>(
+        rows, cols, std::span(offsets.data(), offsets.size()),
+        std::span(indices.data(), indices.size()),
+        std::span(values.data(), values.size()));
+    return PythonCostKernel(std::move(kernel), rows, cols);
+  });
 
   m.def("build_cost_kernel", &_buildCostKernel, "source_coords"_a,
         "target_coords"_a, "metric"_a = "euclidean",
@@ -417,6 +435,8 @@ NB_MODULE(_fastest_ot, m) {
       .def("potentials", &PythonSolver::potentials,
            "Get node potentials (allocates new array, may fail for large "
            "problems)")
+      .def("pivot_count", &PythonSolver::pivotCount,
+           "Successful pivots since construction, including warm start.")
       .def("objective_value", &PythonSolver::objectiveValue,
            nb::call_guard<nb::gil_scoped_release>(),
            "Get optimal objective value")

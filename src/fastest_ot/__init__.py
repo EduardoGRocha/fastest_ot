@@ -30,6 +30,7 @@ __all__ = [
     "ProblemType",
     "NativeCostKernel",
     "build_cost_kernel",
+    "build_sparse_cost_kernel",
     "get_include",
 ]
 
@@ -49,6 +50,31 @@ except ModuleNotFoundError as error:
     from _fastest_ot import DenseNetworkSimplex, ProblemType, build_cost_kernel
 
 from .native_costs import NativeCostKernel
+
+
+def build_sparse_cost_kernel(costs):
+    """Copy a SciPy CSR or COO cost matrix. Missing routes are forbidden.
+
+    Stored zeros are allowed. Each route must have one finite, nonnegative
+    cost. Pass the resulting kernel to DenseNetworkSimplex.
+    """
+    import numpy as np
+    from _fastest_ot import _build_csr_kernel
+
+    if getattr(costs, "format", None) not in ("csr", "coo") or costs.ndim != 2:
+        raise TypeError("expected a two-dimensional SciPy CSR or COO matrix")
+    if np.iscomplexobj(costs.data):
+        raise ValueError("sparse costs must be real")
+    if costs.format == "coo":
+        # SciPy merges repeated coordinates during conversion. Reject a
+        # changed entry count so the solver never uses a summed route cost.
+        stored = costs.nnz
+        costs = costs.tocsr()
+        if costs.nnz != stored:
+            raise ValueError("sparse route coordinates must be unique")
+    if not costs.has_sorted_indices:
+        costs = costs.sorted_indices()
+    return _build_csr_kernel(*costs.shape, costs.indptr, costs.indices, costs.data)
 
 
 def get_include():

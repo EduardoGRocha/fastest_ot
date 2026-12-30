@@ -220,6 +220,7 @@ class DenseNetworkSimplex {
   // After run() converges: OPTIMAL or INFEASIBLE.
   // Once finalized, run() returns immediately without re-executing.
   ProblemType status{MAX_ITER_REACHED};
+  uint64_t pivotCount_ = 0;
 
   NodeEndpointsVector artificialEndpoints_{};
   CostVector artificialCosts_{};
@@ -320,6 +321,9 @@ class DenseNetworkSimplex {
     }
     return MAX_ITER_REACHED;
   }
+
+  // Cumulative successful pivots, including heuristic initialization.
+  [[nodiscard]] uint64_t pivotCount() const noexcept { return pivotCount_; }
 
   /** @brief Return the total cost of the found flow. Complexity O(N + M). */
   CostType totalCost() const {
@@ -535,6 +539,7 @@ class DenseNetworkSimplex {
       _shiftPotentials(plan);
     }
 
+    ++pivotCount_;
     return true;
   }
 
@@ -603,6 +608,10 @@ class DenseNetworkSimplex {
     }
     arcIndex_.insertTreeArc(plan.entering.id);
     arcIndex_.eraseTreeArc(leavingArc);
+    if (costProvider_.sparse() && enteringArcSearch_) {
+      enteringArcSearch_->onSparseTreeInsert(plan.entering.id);
+      enteringArcSearch_->onSparseTreeErase(leavingArc);
+    }
   }
 
   void _shiftPotentials(const PivotPlan& plan) {
@@ -657,7 +666,26 @@ class DenseNetworkSimplex {
     timer.reset("part2");
     ArcVector candidateArcs;
 
-    if (supplyNodes.size() == 1 && demandNodes.size() == 1) {
+    if (const auto* sparse = costProvider_.sparse()) {
+      // Visit only stored routes, including in the single-demand case.
+      const auto cols = layout_.numTargets();
+      const auto invalid = layout_.invalidArc();
+      std::vector<CostType> minima(cols,
+                                   std::numeric_limits<CostType>::infinity());
+      ArcVector winners(cols, invalid);
+      for (const auto src : supplyNodes) {
+        sparse->forEachInSlice(src, 0, cols, [&](size_t col, double cost) {
+          if (cost < minima[col]) {
+            minima[col] = cost;
+            winners[col] = static_cast<ArcsType>(src) * cols + col;
+          }
+        });
+      }
+      for (const auto node : demandNodes) {
+        const auto arc = winners[node - layout_.numSources()];
+        if (arc != invalid) candidateArcs.push_back(arc);
+      }
+    } else if (supplyNodes.size() == 1 && demandNodes.size() == 1) {
       // Perform a reverse graph search from the sink to the source
       BoolVector reached(layout_.nodeCount(), false);
       NodesType srcNode = supplyNodes[0];

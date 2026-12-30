@@ -31,12 +31,10 @@ Scanning through the code, I identified the following flaws in the current POT i
 
 ## What?
 
-This project can be seen as a clean-sheet reimplementation of the network simplex algorithms that aims at addressing these deficiencies. We aim at providing two solvers:
-
-1. A dense solver when arcs have no capacity constraints.
-2. A sparse solver for the situation when many arcs have empty capacity (or prohibitively high costs).
-
-The dense solver supports eager and lazy modes. Lazy mode avoids the `O(N*M)` memory cost by using a sparse representation of the flow matrix and computing costs on the fly. The separate sparse-graph solver remains planned.
+FastestOT solves balanced, uncapacitated transport with a dense matrix, a lazy
+cost kernel, or sparse costs on a fixed set of allowed routes. All three use
+the same simplex pivots and store only nonzero flows. Lazy and sparse inputs
+avoid allocating an entire cost matrix.
 
 ## Current Benchmark Numbers
 
@@ -89,7 +87,7 @@ If you would like to contribute, here is the set of features up for consideratio
 - [ ] Provide a utility function to perform arc mixing
 - [ ] Provide functionality to compact the cost matrix to remove nodes with zero supply/demand
 - [ ] Provide functionality for warm start
-- [ ] Implement the sparse solver
+- [x] Support sparse cost matrices
 - [ ] Implement integer/float costs and flows
 - [ ] Add the Leq/Geq solvers for unbalanced problems (these were also broken in the original implementation)
 
@@ -244,9 +242,35 @@ Create a solver instance. The lengths of `sources` and `targets` determine the p
 
 **`DenseNetworkSimplex(sources, targets, kernel)`**
 
-Create a lazy solver using a pre-built cost kernel from `build_cost_kernel()` or
+Create a solver using a kernel from `build_cost_kernel()`, `build_sparse_cost_kernel()` or
 `NativeCostKernel`. For coordinate kernels, `len(sources)` and `len(targets)`
 must match the kernel's source and target counts.
+
+**`build_sparse_cost_kernel(costs)`**
+
+Pass a two-dimensional SciPy CSR or COO matrix or array. Only stored routes
+are allowed. An explicitly stored zero is a free route. Converting a dense
+array to CSR can drop these zeros. Supply each route once, with a finite,
+nonnegative cost. The kernel copies the data and can be reused.
+
+```python
+import numpy as np
+from scipy.sparse import coo_array
+from fastest_ot import DenseNetworkSimplex, ProblemType, build_sparse_cost_kernel
+
+costs = coo_array(([0., 3., 1.], ([0, 0, 1], [0, 1, 1])), shape=(2, 2))
+kernel = build_sparse_cost_kernel(costs)
+solver = DenseNetworkSimplex(np.array([.6, .4]), np.array([-.5, -.5]), kernel)
+if solver.run() == ProblemType.OPTIMAL.value:
+    print(solver.objective_value())  # 0.7
+```
+
+Even balanced weights can give `ProblemType.INFEASIBLE.value` if the allowed
+routes cannot carry the required mass. The solver stores costs in CSR, skips
+empty rows, and packs target potentials in CSR order for the dense SIMD scan.
+Pricing compares at least `max(10, floor(sqrt(nnz)))` stored routes before
+choosing a pivot, finishing the current row or stopping after a full pass.
+Arc IDs and index limits are the same as in the dense solver.
 
 **`build_cost_kernel(source_coords, target_coords, metric="euclidean")`**
 
