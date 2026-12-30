@@ -67,7 +67,7 @@ template <typename GR, typename FlowType = double, typename CostType = FlowType,
 class DenseNetworkSimplex {
   static constexpr CostType SUPPLY_EPSILON = 1e-8;
   static constexpr uint64_t kMinParallelPotentialNodes = 16'384;
-  static constexpr uint64_t kMinPotentialNodesPerRange = 8'192;
+  static constexpr uint64_t kPotentialRangeSize = 4'096;
 
   static constexpr FlowType MAX_FLOW = std::numeric_limits<FlowType>::max();
   /** Constant for infinite upper bounds (capacities). */
@@ -626,11 +626,11 @@ class DenseNetworkSimplex {
     const uint64_t subtreeSize = basisTree_.subtreeSize(root);
     const uint64_t maxRanges =
         std::min<uint64_t>(static_cast<uint64_t>(threadPool_.numThreads()) * 2,
-                           subtreeSize / kMinPotentialNodesPerRange);
+                           subtreeSize / kPotentialRangeSize);
     if (subtreeSize >= kMinParallelPotentialNodes && maxRanges > 1) {
-      const uint64_t nodesPerRange = (subtreeSize + maxRanges - 1) / maxRanges;
       const auto produceRanges = [&](auto publish) {
-        basisTree_.traverseSubtreeRanges(root, nodesPerRange, publish);
+        basisTree_.traverseRanges(root, subtreeSize, kPotentialRangeSize,
+                                  kPotentialRangeSize / 4, publish);
       };
       const auto applyRange = [&](const PotentialRange& range) {
         basisTree_.traverseSubtree(range.begin, range.end, addPotential);

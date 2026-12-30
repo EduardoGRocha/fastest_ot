@@ -153,34 +153,37 @@ class BasisTree {
   };
 
   template <typename Func>
-  void traverseSubtreeRanges(NodeType root, uint64_t maxRangeSize,
-                             Func&& func) const {
-    assert(maxRangeSize != 0);
-    const uint64_t nodeCount = subtreeSize(root);
-    const NodeType subtreeEnd = thread_[subtreeLast(root)];
-    NodeType rangeBegin = root;
-    uint64_t remaining = nodeCount;
+  void traverseRanges(NodeType begin, uint64_t remaining, uint64_t target,
+                      uint64_t tolerance, Func&& func) const {
+    assert(target > tolerance);
     while (remaining != 0) {
-      NodeType rangeEnd = rangeBegin;
-      const uint64_t rangeSize = std::min(maxRangeSize, remaining);
-      uint64_t toBoundary = rangeSize;
-      while (toBoundary != 0) {
-        const uint64_t childSize = subtreeSize(rangeEnd);
-        if (childSize > 1 && childSize <= toBoundary) {
-          // Skip this complete subtree and continue at its next sibling.
-          rangeEnd = thread_[subtreeLast(rangeEnd)];
-          toBoundary -= childSize;
+      NodeType end = begin;
+      uint64_t count = 0;
+      while (count < target && count < remaining) {
+        const uint64_t size = subtreeSize(end);
+        // Prefer a nearby subtree boundary to descending a long path.
+        // A circular interval can finish inside the current subtree.
+        if (size > target - count && size <= remaining - count) {
+          const uint64_t overshoot = size - (target - count);
+          if (target - count <= tolerance && target - count <= overshoot) break;
+          if (overshoot > tolerance) {
+            end = thread_[end];
+            ++count;
+            continue;
+          }
+        }
+        if (size > 1 && size <= remaining - count) {
+          end = thread_[subtreeLast(end)];
+          count += size;
         } else {
-          // This subtree crosses the boundary. Include its root and descend.
-          rangeEnd = thread_[rangeEnd];
-          --toBoundary;
+          end = thread_[end];
+          ++count;
         }
       }
-      func(SubtreeRange{rangeBegin, rangeEnd});
-      rangeBegin = rangeEnd;
-      remaining -= rangeSize;
+      func(SubtreeRange{begin, end});
+      begin = end;
+      remaining -= count;
     }
-    assert(rangeBegin == subtreeEnd);
   }
 
   struct EdgeExchange {

@@ -104,8 +104,8 @@ TEST(PotentialRangesTest, DynamicRangesCoverPotentialIntervalOnce) {
   pool.dispatchDynamic<NodeRange>(
       1,
       [&](auto publish) {
-        tree.traverseSubtreeRanges(
-            tree.root(), 3, [&](const NodeRange& range) {
+        tree.traverseRanges(
+            tree.root(), tree.subtreeSize(tree.root()), 3, 0, [&](const NodeRange& range) {
               publish(range);
               ++rangesPublished;
             });
@@ -118,6 +118,33 @@ TEST(PotentialRangesTest, DynamicRangesCoverPotentialIntervalOnce) {
 
   EXPECT_EQ(rangesPublished, rangeCount);
   for (uint32_t node = 0; node < 8; ++node) EXPECT_EQ(potentials[node], 3.0);
+}
+
+TEST(PotentialRangesTest, FlexibleRangesRespectCircularInterval) {
+  SpanningTree<uint32_t, uint64_t> tree;
+  tree.initializeStar(5, 6, [](uint32_t) { return true; });
+  tree.exchangeEdge({5, 0, tree.root(), 5}, 0);
+  tree.exchangeEdge({6, 0, tree.root(), 6}, 0);
+
+  std::vector<uint32_t> order;
+  tree.traverseSubtree(tree.root(), [&](auto node) { order.push_back(node.id); });
+  for (size_t start = 0; start < order.size(); ++start) {
+    for (size_t length = 1; length <= order.size(); ++length) {
+      size_t visited = 0;
+      tree.traverseRanges(order[start], length, 4, 1, [&](auto range) {
+        size_t count = 0;
+        tree.traverseSubtree(range.begin, range.end, [&](auto node) {
+          EXPECT_EQ(node.id, order[(start + visited) % order.size()]);
+          ++visited;
+          ++count;
+        });
+        EXPECT_GT(count, 0);
+        EXPECT_LE(count, 5);
+        if (visited < length) EXPECT_GE(count, 3);
+      });
+      EXPECT_EQ(visited, length);
+    }
+  }
 }
 
 TEST(CallbackKernelTest, SliceOnlySupportsScalarAndBatchedFallback) {
