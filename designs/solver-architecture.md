@@ -18,10 +18,11 @@ and result access.
   with vector spill. A basis arc can carry zero flow.
 - `DenseBipartiteLayout` checks index widths and encodes row-major real arcs.
   The C++ graph template supplies the source and target dimensions.
-- `CostProvider` holds one borrowed dense matrix or shared kernel with matching
-  dimensions. A block is identified by its source row, starting target column,
-  and length. Matrix slices return a direct pointer. Lazy slices fill a buffer
-  supplied by the caller.
+- `CostKernel::blockCosts()` returns a contiguous block of stored costs.
+  Dense matrices and CSR rows lend their storage. Lazy kernels fill the
+  caller's scratch buffer with `computeRowSlice()`. CSR blocks carry target
+  columns alongside costs. The tree index stores row-local positions so
+  pricing can mask basic arcs directly in either layout.
 - `ParallelEnteringArcSearch` describes row-bounded blocks, prepares costs,
   builds current membership masks, performs SIMD scans and reduces candidates.
   Raw cost preparation depends on the cost inputs alone. Scanning requires

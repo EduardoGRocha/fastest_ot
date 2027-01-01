@@ -31,10 +31,15 @@ Scanning through the code, I identified the following flaws in the current POT i
 
 ## What?
 
-FastestOT solves balanced, uncapacitated transport with a dense matrix, a lazy
-cost kernel, or sparse costs on a fixed set of allowed routes. All three use
-the same simplex pivots and store only nonzero flows. Lazy and sparse inputs
-avoid allocating an entire cost matrix.
+This project reimplements the network simplex algorithm from scratch to address
+these limitations. We provide two solvers:
+
+1. A dense solver for problems without arc capacity constraints.
+2. A sparse solver for problems where many arcs have zero capacity or
+   prohibitively high costs.
+
+The dense solver supports eager and lazy modes. Lazy mode avoids the
+`O(N*M)` memory cost by storing flows sparsely and computing costs on demand.
 
 ## Current Benchmark Numbers
 
@@ -87,7 +92,6 @@ If you would like to contribute, here is the set of features up for consideratio
 - [ ] Provide a utility function to perform arc mixing
 - [ ] Provide functionality to compact the cost matrix to remove nodes with zero supply/demand
 - [ ] Provide functionality for warm start
-- [x] Support sparse cost matrices
 - [ ] Implement integer/float costs and flows
 - [ ] Add the Leq/Geq solvers for unbalanced problems (these were also broken in the original implementation)
 
@@ -124,6 +128,10 @@ After building, run the Python binding checks with:
 
 ```sh
 PYTHONPATH="$PWD/build:$PWD/src" python3 tests/python_bindings_test.py
+
+# Sparse reference tests use SciPy and POT with sparse EMD support.
+python3 -m pip install scipy 'POT>=0.9.7' pytest
+PYTHONPATH="$PWD/build:$PWD/src" python3 -m pytest -q tests/sparse_costs_test.py
 ```
 
 ### Platform support
@@ -251,7 +259,12 @@ must match the kernel's source and target counts.
 Pass a two-dimensional SciPy CSR or COO matrix or array. Only stored routes
 are allowed. An explicitly stored zero is a free route. Converting a dense
 array to CSR can drop these zeros. Supply each route once, with a finite,
-nonnegative cost. The kernel copies the data and can be reused.
+nonnegative cost.
+
+The kernel borrows sorted CSR buffers with contiguous, aligned `float64` costs
+and `int32` or `int64` indices. It keeps the arrays alive. Leave them unchanged
+while the kernel or a solver uses them. COO conversion, sorting unsorted rows,
+and converting incompatible buffers require copies.
 
 ```python
 import numpy as np
@@ -266,11 +279,7 @@ if solver.run() == ProblemType.OPTIMAL.value:
 ```
 
 Even balanced weights can give `ProblemType.INFEASIBLE.value` if the allowed
-routes cannot carry the required mass. The solver stores costs in CSR, skips
-empty rows, and packs target potentials in CSR order for the dense SIMD scan.
-Pricing compares at least `max(10, floor(sqrt(nnz)))` stored routes before
-choosing a pivot, finishing the current row or stopping after a full pass.
-Arc IDs and index limits are the same as in the dense solver.
+routes cannot carry the required mass.
 
 **`build_cost_kernel(source_coords, target_coords, metric="euclidean")`**
 

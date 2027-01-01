@@ -7,14 +7,56 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 #include "aligned_allocator.h"
 #include "cost_callback.h"
 #include "simd_kernels.h"
+#include "timers.h"
 
 namespace fastest_ot {
+
+// A contiguous view of native SciPy CSR indices. Dispatch once per gather.
+class CsrIndices {
+ public:
+  CsrIndices() = default;
+  CsrIndices(std::span<const int32_t> values) : values_(values) {}
+  CsrIndices(std::span<const int64_t> values) : values_(values) {}
+
+  size_t size() const {
+    return std::visit([](auto v) { return v.size(); }, values_);
+  }
+  bool empty() const { return size() == 0; }
+  int64_t operator[](size_t i) const {
+    return std::visit([i](auto v) -> int64_t { return v[i]; }, values_);
+  }
+  CsrIndices subspan(size_t start, size_t count) const {
+    return std::visit(
+        [&](auto v) { return CsrIndices(v.subspan(start, count)); }, values_);
+  }
+  size_t lowerBound(uint64_t column) const {
+    return std::visit(
+        [&](auto v) -> size_t {
+          return std::lower_bound(v.begin(), v.end(),
+                                  static_cast<int64_t>(column)) -
+                 v.begin();
+        },
+        values_);
+  }
+  void gather(const double* targets, double* out) const {
+    std::visit(
+        [&](auto v) {
+          for (size_t i = 0; i < v.size(); ++i) out[i] = targets[v[i]];
+        },
+        values_);
+  }
+
+ private:
+  std::variant<std::span<const int32_t>, std::span<const int64_t>> values_;
+};
 
 /// Metric selector for the coordinate-based lazy solve overloads.
 enum class Metric { kEuclidean, kL1, kSquaredEuclidean };
@@ -32,6 +74,23 @@ enum class Metric { kEuclidean, kL1, kSquaredEuclidean };
 class CostKernel {
  public:
   virtual ~CostKernel() = default;
+
+  // Offset counts stored entries within a row. Dense columns are consecutive.
+  // CSR offsets index rowColumns(). The result borrows kernel storage or
+  // scratch.
+  virtual const double* blockCosts(uint64_t row, uint64_t offset,
+                                   uint64_t count, double* scratch) const {
+    AggTimer timer(COST);
+    computeRowSlice(row, offset, count, scratch);
+    return scratch;
+  }
+
+  virtual bool needsScratch() const noexcept { return true; }
+  virtual void checkShape(size_t, size_t) const {}
+  // Empty CSR rows have no routes. Dense rows use implicit column IDs.
+  virtual bool hasExplicitColumns() const noexcept { return false; }
+  virtual CsrIndices rowColumns(size_t) const { return {}; }
+  virtual size_t storedCount() const noexcept { return 0; }
 
   /**
    * Populate out[0..numCols-1] with costs from source srcIdx
@@ -53,6 +112,45 @@ class CostKernel {
    * Discouraged in hot loops; prefer computeRowSlice.
    */
   virtual double computeArc(uint64_t src, uint64_t tgt) const = 0;
+};
+
+// Borrow a row-major matrix for the lifetime of the solve.
+class DenseCost final : public CostKernel {
+ public:
+  DenseCost(const double* matrix, size_t rows, size_t cols)
+      : matrix_(matrix), rows_(rows), cols_(cols) {
+    if (!matrix || !rows || !cols)
+      throw std::invalid_argument("invalid cost matrix");
+    if (rows > std::numeric_limits<size_t>::max() / cols)
+      throw std::invalid_argument("matrix dimensions overflow arc count");
+  }
+
+  void checkShape(size_t rows, size_t cols) const override {
+    if (rows != rows_ || cols != cols_)
+      throw std::invalid_argument(
+          "cost dimensions must match source/target counts");
+  }
+  bool needsScratch() const noexcept override { return false; }
+  const double* blockCosts(uint64_t row, uint64_t offset, uint64_t,
+                           double*) const override {
+    return matrix_ + row * cols_ + offset;
+  }
+  void computeRowSlice(uint64_t row, uint64_t first, uint64_t count,
+                       double* out) const override {
+    std::copy_n(blockCosts(row, first, count, nullptr), count, out);
+  }
+  double computeArc(uint64_t row, uint64_t col) const override {
+    return matrix_[row * cols_ + col];
+  }
+  double maxPossibleCost(size_t rows, size_t cols) const override {
+    checkShape(rows, cols);
+    return *std::max_element(matrix_, matrix_ + rows_ * cols_);
+  }
+
+ private:
+  const double* matrix_;
+  size_t rows_;
+  size_t cols_;
 };
 
 // ============================================================================

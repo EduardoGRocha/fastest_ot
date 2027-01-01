@@ -47,9 +47,9 @@
 #include <vector>
 
 #include "aligned_allocator.h"
-#include "compiler.h"
 #include "basis_tree.h"
-#include "cost_provider.h"
+#include "compiler.h"
+#include "costs.h"
 #include "dense_bipartite_layout.h"
 #include "entering_arc_search.h"
 #include "thirdparty/emhash/hash_table5.hpp"
@@ -59,9 +59,11 @@
 
 namespace fastest_ot {
 
-// Primal network simplex specialized for balanced, dense, uncapacitated OT.
-// GR remains a source/target-count adapter for existing C++ callers; internal
-// operations use DenseBipartiteLayout and never dispatch through graph methods.
+// Primal network simplex specialized for balanced, uncapacitated OT over dense
+// or sparse routes. GR remains a source/target-count adapter for existing C++
+// callers; internal operations use DenseBipartiteLayout and never dispatch
+// through graph methods.
+// TODO: Rename to ParallelSIMDNetworkSimplex before merging sparse support.
 template <typename GR, typename FlowType = double, typename CostType = FlowType,
           typename NodesType = short int, typename ArcsType = int32_t>
 class DenseNetworkSimplex {
@@ -81,7 +83,6 @@ class DenseNetworkSimplex {
 
   using BasisTreeType = BasisTree<NodesType, ArcsType>;
 
-  using ArcVector = std::vector<ArcsType>;
   using ValueVector = std::vector<FlowType>;
   using CostVector = std::vector<CostType, AlignedAllocator<CostType, 64>>;
   using BoolVector = std::vector<char>;
@@ -134,26 +135,16 @@ class DenseNetworkSimplex {
    */
   DenseNetworkSimplex(const GR graph, const double* sources,
                       const double* targets, const double* costs)
-      : DenseNetworkSimplex(graph, sources, targets,
-                            CostProvider::FromMatrix(costs, graph._n1,
-                                                     graph._n2)) {}
+      : DenseNetworkSimplex(
+            graph, sources, targets,
+            std::make_shared<DenseCost>(costs, graph._n1, graph._n2)) {}
 
-  /** Construct a lazy solver with shared ownership of the cost kernel. */
+  /** Construct a solver with shared ownership of the cost kernel. */
   DenseNetworkSimplex(const GR graph, const double* sources,
                       const double* targets, std::shared_ptr<CostKernel> kernel)
-      : DenseNetworkSimplex(graph, sources, targets,
-                            CostProvider::FromKernel(std::move(kernel),
-                                                     graph._n1, graph._n2)) {}
-
-  DenseNetworkSimplex(const GR graph, const double* sources,
-                      const double* targets, CostProvider provider)
-      : layout_(graph._n1, graph._n2),
-        costProvider_(std::move(provider)) {
-    if (costProvider_.numSources() != layout_.numSources() ||
-        costProvider_.numTargets() != layout_.numTargets()) {
-      throw std::invalid_argument(
-          "cost dimensions must match source/target counts");
-    }
+      : layout_(graph._n1, graph._n2), costs_(std::move(kernel)) {
+    if (!costs_) throw std::invalid_argument("cost kernel must not be null");
+    costs_->checkShape(layout_.numSources(), layout_.numTargets());
     if (!sources || !targets) {
       throw std::invalid_argument("source and target buffers must not be null");
     }
@@ -190,10 +181,10 @@ class DenseNetworkSimplex {
     }
 
     enteringArcSearch_.emplace(layout_.numSources(), layout_.numTargets(),
-                               realArcCount_, potentials_.data(), costProvider_,
+                               realArcCount_, potentials_.data(), *costs_,
                                &arcIndex_, threadPool_);
     // Preserve the existing initial cursor choice for lazy costs.
-    if (costProvider_.needsScratch())
+    if (costs_->needsScratch() || costs_->hasExplicitColumns())
       enteringArcSearch_->resetSearch(lastWarmStartArc);
   }
 
@@ -211,7 +202,7 @@ class DenseNetworkSimplex {
   ArcsType realArcCount_{};
 
   // Parameters of the problem
-  CostProvider costProvider_;
+  std::shared_ptr<CostKernel> costs_;
   std::optional<CostType> maxCost_{std::nullopt};
 
   // Solver status: tracks construction success and convergence state.
@@ -240,6 +231,7 @@ class DenseNetworkSimplex {
   struct EnteringArc {
     ArcsType id;
     NodeEndpoints endpoints;
+    uint32_t position;
   };
   struct PivotPlan {
     EnteringArc entering;
@@ -303,7 +295,7 @@ class DenseNetworkSimplex {
 
     uint64_t iters_done = 0;
     while (max_iters == 0 || iters_done < max_iters) {
-      std::optional<ArcsType> entering;
+      std::optional<PricedArc<ArcsType>> entering;
       {
         AggTimer t(ENTERING);
         entering = enteringArcSearch_->findEnteringArc();
@@ -374,12 +366,16 @@ class DenseNetworkSimplex {
     return *maxCost_;
   }
 
-  CostType _computeMaxCost() { return costProvider_.maxCostBound(); }
+  CostType _computeMaxCost() {
+    return costs_->maxPossibleCost(layout_.numSources(), layout_.numTargets());
+  }
 
   CostType _arcCost(ArcsType arc_id) const {
     if (arc_id >= layout_.realArcCount())
       return artificialCosts_[arc_id - layout_.realArcCount()];
-    return costProvider_.arcCost(arc_id);
+    const auto [row, col] =
+        detail::denseArcCoordinates(arc_id, layout_.numTargets());
+    return costs_->computeArc(row, col);
   }
 
   /** Called once from the constructor before supply values are applied. */
@@ -392,7 +388,7 @@ class DenseNetworkSimplex {
     // TreeArcIndex.
     arcIndex_ = TreeArcIndex<ArcsType>(
         layout_.numSources(), layout_.realArcCount(), layout_.numTargets(),
-        static_cast<ArcsType>(artificialArcsNum));
+        static_cast<ArcsType>(artificialArcsNum), costs_.get());
 
     artificialEndpoints_.resize(artificialArcsNum);
     artificialCosts_.resize(artificialArcsNum);
@@ -512,12 +508,14 @@ class DenseNetworkSimplex {
 
   // The only owner of the basis-update sequence, shared by initialization and
   // normal iterations. Physical endpoints are decoded once for the whole pivot.
-  bool _performPivot(ArcsType enteringId) {
-    PivotPlan plan{{enteringId, _arcEndpoints(enteringId)}};
+  bool _performPivot(PricedArc<ArcsType> entering) {
+    PivotPlan plan{
+        {entering.id, _arcEndpoints(entering.id), entering.position}};
     {
       AggTimer timer(JOIN);
-      plan.exchange.join = basisTree_.commonAncestor(
-          plan.entering.endpoints.sourceNode, plan.entering.endpoints.targetNode);
+      plan.exchange.join =
+          basisTree_.commonAncestor(plan.entering.endpoints.sourceNode,
+                                    plan.entering.endpoints.targetNode);
     }
     {
       AggTimer timer(LEAVING);
@@ -606,12 +604,8 @@ class DenseNetworkSimplex {
       throw std::logic_error(
           "leaving arc must have zero flow in the uncapacitated solver");
     }
-    arcIndex_.insertTreeArc(plan.entering.id);
+    arcIndex_.insertTreeArc(plan.entering.id, plan.entering.position);
     arcIndex_.eraseTreeArc(leavingArc);
-    if (costProvider_.sparse() && enteringArcSearch_) {
-      enteringArcSearch_->onSparseTreeInsert(plan.entering.id);
-      enteringArcSearch_->onSparseTreeErase(leavingArc);
-    }
   }
 
   void _shiftPotentials(const PivotPlan& plan) {
@@ -664,26 +658,33 @@ class DenseNetworkSimplex {
     if (totalSupply <= 0 || demandNodes.empty()) return true;
 
     timer.reset("part2");
-    ArcVector candidateArcs;
+    std::vector<PricedArc<ArcsType>> candidateArcs;
 
-    if (const auto* sparse = costProvider_.sparse()) {
+    if (costs_->hasExplicitColumns()) {
       // Visit only stored routes, including in the single-demand case.
       const auto cols = layout_.numTargets();
       const auto invalid = layout_.invalidArc();
       std::vector<CostType> minima(cols,
                                    std::numeric_limits<CostType>::infinity());
-      ArcVector winners(cols, invalid);
+      std::vector<PricedArc<ArcsType>> winners(cols, {invalid, 0});
       for (const auto src : supplyNodes) {
-        sparse->forEachInSlice(src, 0, cols, [&](size_t col, double cost) {
-          if (cost < minima[col]) {
-            minima[col] = cost;
-            winners[col] = static_cast<ArcsType>(src) * cols + col;
+        const auto base = static_cast<ArcsType>(src) * cols;
+        const auto columns = costs_->rowColumns(src);
+        if (columns.empty()) continue;
+        const auto* values =
+            costs_->blockCosts(src, 0, columns.size(), nullptr);
+        for (size_t pos = 0; pos < columns.size(); ++pos) {
+          const auto col = columns[pos];
+          if (values[pos] < minima[col]) {
+            minima[col] = values[pos];
+            winners[col] = {static_cast<ArcsType>(base + col),
+                            static_cast<uint32_t>(pos)};
           }
-        });
+        }
       }
       for (const auto node : demandNodes) {
-        const auto arc = winners[node - layout_.numSources()];
-        if (arc != invalid) candidateArcs.push_back(arc);
+        const auto winner = winners[node - layout_.numSources()];
+        if (winner.id != invalid) candidateArcs.push_back(winner);
       }
     } else if (supplyNodes.size() == 1 && demandNodes.size() == 1) {
       // Perform a reverse graph search from the sink to the source
@@ -704,7 +705,8 @@ class DenseNetworkSimplex {
           if (reached[neighborSource = layout_.endpoints(arc).sourceNode])
             continue;
           if (INF_FLOW >= totalSupply) {
-            candidateArcs.push_back(arc);
+            candidateArcs.push_back(
+                {arc, static_cast<uint32_t>(arc % layout_.numTargets())});
             reached[neighborSource] = true;
             stack.push_back(neighborSource);
           }
@@ -733,7 +735,7 @@ class DenseNetworkSimplex {
       const uint64_t firstTgtIdx = firstDemand - layout_.numSources();
       const size_t targetSpan = demandNodes.back() - firstDemand + 1;
       const bool contiguousTargets = targetSpan == numDemandNodes;
-      const bool needsScratch = costProvider_.needsScratch();
+      const bool needsScratch = costs_->needsScratch();
       std::vector<CostType> rowBuffers(needsScratch ? numThreads * targetSpan
                                                     : 0);
 
@@ -750,8 +752,8 @@ class DenseNetworkSimplex {
         for (size_t supplyIdx = firstSupplyIdx; supplyIdx < endSupplyIdx;
              ++supplyIdx) {
           const NodesType srcNode = supplyNodes[supplyIdx];
-          const double* FASTEST_OT_RESTRICT rowCosts = costProvider_.blockCosts(
-              srcNode, firstTgtIdx, targetSpan, rowBuffer);
+          const double* FASTEST_OT_RESTRICT rowCosts =
+              costs_->blockCosts(srcNode, firstTgtIdx, targetSpan, rowBuffer);
           const ArcsType firstRowArc =
               static_cast<ArcsType>(srcNode) * layout_.numTargets() +
               firstTgtIdx;
@@ -797,22 +799,26 @@ class DenseNetworkSimplex {
       candidateArcs.reserve(candidateArcs.size() + numDemandNodes);
       for (size_t demandIdx = 0; demandIdx < numDemandNodes; ++demandIdx) {
         if (minArcs[demandIdx] != invalidArc) {
-          candidateArcs.push_back(minArcs[demandIdx]);
+          candidateArcs.push_back(
+              {minArcs[demandIdx],
+               static_cast<uint32_t>(minArcs[demandIdx] %
+                                     layout_.numTargets())});
         }
       }
     }
 
     // Apply candidates through the same pivot path used by run().
-    for (ArcsType arc : candidateArcs) {
+    for (const auto candidate : candidateArcs) {
+      const auto arc = candidate.id;
       lastArc = arc;
       const auto [srcNode, tgtNode] = _arcEndpoints(arc);
       if (arcIndex_.isTree(arc) ||
           _arcCost(arc) + potentials_[srcNode] - potentials_[tgtNode] >= 0)
         continue;
-      if (!_performPivot(arc)) return false;
+      if (!_performPivot(candidate)) return false;
     }
     return true;
   }
-};  // class NetworkSimplexSimple
+};  // class DenseNetworkSimplex
 
 }  // namespace fastest_ot

@@ -11,11 +11,10 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
-#include <variant>
 #include <vector>
 
 #include "aligned_allocator.h"
-#include "cost_provider.h"
+#include "costs.h"
 #include "dense_bipartite_layout.h"
 #include "simd_kernels.h"
 #include "thread_pool.h"
@@ -38,6 +37,7 @@ class ParallelEnteringArcSearch {
     ArcsType count;
     BlockCoordinate sourceIndex;
     BlockCoordinate firstTargetIndex;
+    CsrIndices columns{};
   };
 
   struct ScanScratch {
@@ -45,24 +45,23 @@ class ParallelEnteringArcSearch {
     std::vector<int8_t> eligible;
     std::vector<ArcsType> dirty;
     const Cost* costs = nullptr;
-    std::span<const uint32_t> columns;
   };
 
   struct alignas(64) ScanResult {
     Cost min_cost = 0;
     ArcsType best_arc = std::numeric_limits<ArcsType>::max();
     bool found = false;
+    uint32_t position = 0;
   };
 
   // The caller owns the pool and keeps it alive for this search.
   ParallelEnteringArcSearch(NodesType numRows, NodesType numColumns,
                             ArcsType realArcCount, const Cost* potentials,
-                            const CostProvider& costs,
+                            const CostKernel& costs,
                             const TreeArcIndex<ArcsType>* treeArcs,
                             CostThreadPool& pool)
       : numRows_(numRows),
         numColumns_(numColumns),
-        realArcCount_(realArcCount),
         blockSize_(_blockSizeFor(realArcCount, pool.numThreads())),
         blocksPerRow_((static_cast<uint64_t>(numColumns) + blockSize_ - 1) /
                       blockSize_),
@@ -70,90 +69,38 @@ class ParallelEnteringArcSearch {
         pi_(potentials),
         arcIndex_(treeArcs),
         costs_(costs),
+        explicitColumns_(costs.hasExplicitColumns()),
         pool_(pool),
         results_(pool_.numThreads()) {
-    if (const auto* sparse = costs_.sparse()) {
+    if (explicitColumns_) {
       for (BlockCoordinate row = 0; row < numRows_; ++row) {
-        if (!sparse->row(row).columns.empty()) sparseRows_.push_back(row);
+        if (!costs_.rowColumns(row).empty()) sparseRows_.push_back(row);
       }
       // POT's block search counts stored arcs, including basic arcs. Finish
       // the current row so a single SIMD scan never crosses source nodes.
       // When pricing in parallel, target a ~4x wider combined window split
-      // across workers so each pivot evaluates more candidates without stalling.
+      // across workers so each pivot evaluates more candidates without
+      // stalling.
       const uint64_t singleBudget = std::max<uint64_t>(
           10, static_cast<uint64_t>(
-                  std::sqrt(static_cast<double>(sparse->storedCount()))));
+                  std::sqrt(static_cast<double>(costs_.storedCount()))));
       sparseBudget_ =
           pool_.numThreads() > 1
               ? std::max<uint64_t>(10, (4 * singleBudget) / pool_.numThreads())
               : singleBudget;
       blockCount_ = sparseRows_.size();
       if (blockCount_ > 0) {
-        const uint64_t avgRow = std::max<uint64_t>(
-            1, sparse->storedCount() / blockCount_);
-        sparseChunkRows_ = std::clamp<uint64_t>(
-            (sparseBudget_ + avgRow - 1) / avgRow, 1, 64);
-      }
-      if (arcIndex_) {
-        sparseTreeOffsets_.resize(numRows_);
-        for (const auto row : sparseRows_) {
-          for (const ArcsType arc :
-               arcIndex_->treeArcsForSource(static_cast<int>(row))) {
-            onSparseTreeInsert(arc);
-          }
-        }
-      }
-    }
-  }
-
-  void onSparseTreeInsert(ArcsType arc) {
-    if (sparseTreeOffsets_.empty() || arc >= realArcCount_) return;
-    const auto [row, col] = detail::denseArcCoordinates(arc, numColumns_);
-    if (const auto pos = _sparseOffset(row, col)) {
-      auto& entry = sparseTreeOffsets_[row];
-      if (auto* sb = std::get_if<SmallOffsetBuf>(&entry)) {
-        if (sb->size < SmallOffsetBuf::kInlineCap) {
-          sb->data[sb->size++] = *pos;
-          return;
-        }
-        std::vector<uint32_t> vec(sb->data.begin(),
-                                  sb->data.begin() + SmallOffsetBuf::kInlineCap);
-        vec.push_back(*pos);
-        entry = std::move(vec);
-      } else {
-        std::get<std::vector<uint32_t>>(entry).push_back(*pos);
-      }
-    }
-  }
-
-  void onSparseTreeErase(ArcsType arc) {
-    if (sparseTreeOffsets_.empty() || arc >= realArcCount_) return;
-    const auto [row, col] = detail::denseArcCoordinates(arc, numColumns_);
-    if (const auto pos = _sparseOffset(row, col)) {
-      auto& entry = sparseTreeOffsets_[row];
-      if (auto* sb = std::get_if<SmallOffsetBuf>(&entry)) {
-        for (int i = 0; i < sb->size; ++i) {
-          if (sb->data[i] == *pos) {
-            sb->data[i] = sb->data[--sb->size];
-            return;
-          }
-        }
-      } else {
-        auto& vec = std::get<std::vector<uint32_t>>(entry);
-        for (size_t i = 0; i < vec.size(); ++i) {
-          if (vec[i] == *pos) {
-            vec[i] = vec.back();
-            vec.pop_back();
-            return;
-          }
-        }
+        const uint64_t avgRow =
+            std::max<uint64_t>(1, costs_.storedCount() / blockCount_);
+        sparseChunkRows_ =
+            std::clamp<uint64_t>((sparseBudget_ + avgRow - 1) / avgRow, 1, 64);
       }
     }
   }
 
   [[nodiscard]] uint64_t blockCount() const noexcept { return blockCount_; }
   [[nodiscard]] uint64_t nextBlock() const noexcept {
-    if (costs_.sparse()) return sparseCursor_;
+    if (explicitColumns_) return sparseCursor_;
     return blockCount_
                ? nextBlock_.load(std::memory_order_relaxed) % blockCount_
                : 0;
@@ -162,10 +109,15 @@ class ParallelEnteringArcSearch {
   [[nodiscard]] Block describeBlock(uint64_t blockIndex) const {
     if (!blockCount_) throw std::out_of_range("no pricing blocks");
     blockIndex %= blockCount_;
-    if (const auto* sparse = costs_.sparse()) {
+    if (explicitColumns_) {
       const auto row = sparseRows_[blockIndex];
-      return {blockIndex, static_cast<ArcsType>(row) * numColumns_,
-              static_cast<ArcsType>(sparse->row(row).columns.size()), row, 0};
+      const auto columns = costs_.rowColumns(row);
+      return {blockIndex,
+              static_cast<ArcsType>(row) * numColumns_,
+              static_cast<ArcsType>(columns.size()),
+              row,
+              0,
+              columns};
     }
     const uint64_t sourceIndex = blockIndex / blocksPerRow_;
     const uint64_t firstTargetIndex = (blockIndex % blocksPerRow_) * blockSize_;
@@ -179,18 +131,11 @@ class ParallelEnteringArcSearch {
 
   // Raw-cost preparation is independent of potentials and tree membership.
   void prepareCosts(const Block& block, ScanScratch& scratch) const {
-    if (const auto* sparse = costs_.sparse()) {
-      const auto row = sparse->row(block.sourceIndex);
-      scratch.columns = row.columns;
-      scratch.costs = row.costs.data();
-      return;
-    }
-    scratch.columns = {};
-    if (costs_.needsScratch() && scratch.buffer.size() < blockSize_) {
-      scratch.buffer.resize(blockSize_);
+    if (costs_.needsScratch() && scratch.buffer.size() < block.count) {
+      scratch.buffer.resize(block.count);
     }
     scratch.costs = costs_.blockCosts(block.sourceIndex, block.firstTargetIndex,
-                                     block.count, scratch.buffer.data());
+                                      block.count, scratch.buffer.data());
   }
 
   // Only call while potentials and membership are stable for this search.
@@ -198,23 +143,19 @@ class ParallelEnteringArcSearch {
     if (scratch.eligible.size() < block.count) {
       scratch.eligible.resize(block.count, int8_t{1});
     }
-    if (!scratch.columns.empty()) {
-      _prepareTreeMask<true>(block, scratch);
-      // Costs are contiguous in CSR. Pack only the changing potentials.
-      const auto* targets = pi_ + numRows_;
-      if (scratch.buffer.size() < block.count) scratch.buffer.resize(block.count);
-      for (size_t i = 0; i < block.count; ++i) {
-        scratch.buffer[i] = targets[scratch.columns[i]];
-      }
-      return _scanBlock<true>(block, scratch, scratch.buffer.data());
+    _prepareTreeMask(block, scratch);
+    const auto* targets = pi_ + numRows_;
+    if (block.columns.empty()) {
+      return _scanBlock(block, scratch, targets + block.firstTargetIndex);
     }
-    _prepareTreeMask<false>(block, scratch);
-    return _scanBlock<false>(block, scratch, pi_ + numRows_ + block.firstTargetIndex);
+    if (scratch.buffer.size() < block.count) scratch.buffer.resize(block.count);
+    block.columns.gather(targets, scratch.buffer.data());
+    return _scanBlock(block, scratch, scratch.buffer.data());
   }
 
-  std::optional<ArcsType> findEnteringArc() {
+  std::optional<PricedArc<ArcsType>> findEnteringArc() {
     if (blockCount_ == 0) return std::nullopt;
-    if (costs_.sparse()) {
+    if (explicitColumns_) {
       return _findSparseEnteringArc();
     }
     std::atomic<bool> found{false};
@@ -241,14 +182,15 @@ class ParallelEnteringArcSearch {
     for (const auto& result : results_) _keepBetter(best, result);
     if (best.best_arc == std::numeric_limits<ArcsType>::max())
       return std::nullopt;
-    return best.best_arc;
+    return PricedArc<ArcsType>{best.best_arc, best.position};
   }
 
   void resetSearch(ArcsType arc) {
     const auto [sourceIndex, targetIndex] =
         detail::denseArcCoordinates(arc, numColumns_);
-    if (costs_.sparse()) {
-      const auto row = std::lower_bound(sparseRows_.begin(), sparseRows_.end(), sourceIndex);
+    if (explicitColumns_) {
+      const auto row =
+          std::lower_bound(sparseRows_.begin(), sparseRows_.end(), sourceIndex);
       sparseCursor_ = row == sparseRows_.end() ? 0 : row - sparseRows_.begin();
       return;
     }
@@ -257,7 +199,7 @@ class ParallelEnteringArcSearch {
   }
 
  private:
-  std::optional<ArcsType> _findSparseEnteringArc() {
+  std::optional<PricedArc<ArcsType>> _findSparseEnteringArc() {
     const uint32_t jobs = pool_.numThreads();
     if (jobs <= 1 || blockCount_ < uint64_t{jobs} * 4) {
       ScanResult best;
@@ -270,12 +212,13 @@ class ParallelEnteringArcSearch {
         const auto candidate = scanPreparedBlock(block, sparseScratch_);
         if (candidate.found) _keepBetter(best, candidate);
         if (priced >= sparseBudget_) {
-          if (best.found) return best.best_arc;
+          if (best.found)
+            return PricedArc<ArcsType>{best.best_arc, best.position};
           priced = 0;
         }
       }
       // The last partial group still participates in the optimality check.
-      if (best.found) return best.best_arc;
+      if (best.found) return PricedArc<ArcsType>{best.best_arc, best.position};
       return std::nullopt;
     }
 
@@ -319,7 +262,7 @@ class ParallelEnteringArcSearch {
     if (best.best_arc == std::numeric_limits<ArcsType>::max()) {
       return std::nullopt;
     }
-    return best.best_arc;
+    return PricedArc<ArcsType>{best.best_arc, best.position};
   }
 
   static void _keepBetter(ScanResult& best, const ScanResult& candidate) {
@@ -330,58 +273,24 @@ class ParallelEnteringArcSearch {
     }
   }
 
-  template <bool SPARSE>
   void _prepareTreeMask(const Block& block, ScanScratch& scratch) const {
-    for (ArcsType offset : scratch.dirty) scratch.eligible[offset] = int8_t{1};
+    for (auto pos : scratch.dirty) scratch.eligible[pos] = 1;
     scratch.dirty.clear();
     if (!arcIndex_) return;
-    if constexpr (SPARSE) {
-      const auto& entry = sparseTreeOffsets_[block.sourceIndex];
-      const auto mark = [&](uint32_t offset) {
-        scratch.eligible[offset] = 0;
-        scratch.dirty.push_back(static_cast<ArcsType>(offset));
-      };
-      if (const auto* sb = std::get_if<SmallOffsetBuf>(&entry)) {
-        for (int i = 0; i < sb->size; ++i) mark(sb->data[i]);
-      } else {
-        for (uint32_t offset : std::get<std::vector<uint32_t>>(entry)) {
-          mark(offset);
-        }
-      }
-      return;
-    }
-    for (ArcsType arc :
-         arcIndex_->treeArcsForSource(static_cast<int>(block.sourceIndex))) {
-      const ArcsType offset = arc - block.firstArc;
-      if (arc < block.firstArc || offset >= block.count) continue;
-      scratch.eligible[offset] = 0;
-      scratch.dirty.push_back(offset);
+    for (auto position : arcIndex_->treePositionsForSource(block.sourceIndex)) {
+      const auto lane = position - block.firstTargetIndex;
+      if (lane >= block.count) continue;
+      scratch.eligible[lane] = 0;
+      scratch.dirty.push_back(lane);
     }
   }
-
-  [[nodiscard]] std::optional<uint32_t> _sparseOffset(uint64_t row,
-                                                      uint64_t col) const {
-    const auto columns = costs_.sparse()->row(row).columns;
-    const auto key = static_cast<uint32_t>(col);
-    const auto it = std::lower_bound(columns.begin(), columns.end(), key);
-    if (it == columns.end() || *it != key) return std::nullopt;
-    return static_cast<uint32_t>(it - columns.begin());
-  }
-
-  struct SmallOffsetBuf {
-    static constexpr int kInlineCap =
-        (sizeof(std::vector<uint32_t>) - sizeof(int8_t)) / sizeof(uint32_t);
-    std::array<uint32_t, kInlineCap> data{};
-    int8_t size = 0;
-  };
-  using OffsetEntry = std::variant<SmallOffsetBuf, std::vector<uint32_t>>;
 
   static ArcsType _blockSizeFor(ArcsType arcCount, uint32_t pricingLanes) {
     constexpr double blocksPerLane = 2.0;
     constexpr ArcsType minimum = 128;
-    auto count = std::max(
-        ArcsType(std::sqrt(static_cast<double>(arcCount)) /
-                 (blocksPerLane * pricingLanes)), minimum);
+    auto count = std::max(ArcsType(std::sqrt(static_cast<double>(arcCount)) /
+                                   (blocksPerLane * pricingLanes)),
+                          minimum);
     constexpr size_t alignment =
         std::lcm(size_t{32}, size_t{64} / sizeof(ArcsType));
     return ((count + alignment - 1) / alignment) * alignment;
@@ -389,39 +298,43 @@ class ParallelEnteringArcSearch {
 
   const NodesType numRows_;
   const NodesType numColumns_;
-  const ArcsType realArcCount_;
   const ArcsType blockSize_;
   const uint64_t blocksPerRow_;
   uint64_t blockCount_;
   std::vector<BlockCoordinate> sparseRows_;
-  std::vector<OffsetEntry> sparseTreeOffsets_;
   uint64_t sparseBudget_ = 0;
   uint64_t sparseChunkRows_ = 1;
   ScanScratch sparseScratch_;
   uint64_t sparseCursor_ = 0;
   const Cost* pi_;
   const TreeArcIndex<ArcsType>* arcIndex_;
-  const CostProvider& costs_;
+  const CostKernel& costs_;
+  const bool explicitColumns_;
   CostThreadPool& pool_;
   std::atomic<uint64_t> nextBlock_{};
   std::vector<ScanResult> results_;
 
-  template <bool SPARSE>
   ScanResult _scanBlock(const Block& block, const ScanScratch& scratch,
                         const double* targetPotentials) const {
     const auto source = pi_[block.sourceIndex];
-    const auto* mask = scratch.dirty.empty() ? nullptr : scratch.eligible.data();
-    const auto minimum = simd::ScanReducedCosts(
-        scratch.costs, targetPotentials, source, mask, block.count);
+    const auto* mask =
+        scratch.dirty.empty() ? nullptr : scratch.eligible.data();
+    const auto minimum = simd::ScanReducedCosts(scratch.costs, targetPotentials,
+                                                source, mask, block.count);
     if (minimum.offset < 0) return {};
-    auto offset = static_cast<ArcsType>(minimum.offset);
-    if constexpr (SPARSE) offset = static_cast<ArcsType>(scratch.columns[offset]);
-    const auto arc = block.firstArc + offset;
+    const auto lane = static_cast<uint32_t>(minimum.offset);
+    const auto column = block.columns.empty()
+                            ? lane
+                            : static_cast<uint32_t>(block.columns[lane]);
+    const auto arc = static_cast<ArcsType>(block.firstArc + column);
     const auto target = targetPotentials[minimum.offset];
     const auto cost = scratch.costs[minimum.offset];
     const auto reduced = minimum.cost;
-    const double scale = std::max({std::abs(source), std::abs(target), std::abs(cost)});
-    return {static_cast<Cost>(reduced), arc, reduced < -REDUCED_COST_EPSILON * scale};
+    const double scale =
+        std::max({std::abs(source), std::abs(target), std::abs(cost)});
+    return {static_cast<Cost>(reduced), arc,
+            reduced < -REDUCED_COST_EPSILON * scale,
+            block.firstTargetIndex + lane};
   }
 };
 

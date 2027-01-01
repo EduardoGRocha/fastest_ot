@@ -1,3 +1,5 @@
+#include "fastest_ot/entering_arc_search.h"
+
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -7,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "fastest_ot/entering_arc_search.h"
+#include "fastest_ot/sparse_costs.h"
 #include "indexed_costs.h"
 
 namespace fastest_ot {
@@ -15,7 +17,7 @@ namespace {
 
 TEST(EnteringArcSearchTest, PreparedCostsUseCurrentPotentialsAndMembership) {
   // Given a pricing block with prepared costs
-  auto costs = CostProvider::FromKernel(std::make_shared<IndexedCosts>(), 1, 3);
+  IndexedCosts costs;
   TreeArcIndex<uint32_t> index(1, 3, 3, 4);
   double potentials[] = {0, 0, 0, 0};
   using Search = ParallelEnteringArcSearch<uint16_t, uint32_t, double>;
@@ -48,13 +50,13 @@ TEST(EnteringArcSearchTest, SparseBlocksSkipHolesAndRefreshTreeMembership) {
   const std::vector<double> values{0, 1, 2};
   auto kernel =
       std::make_shared<SparseCostKernel>(3, 301, offsets, columns, values);
-  auto costs = CostProvider::FromKernel(kernel, 3, 301);
-  TreeArcIndex<uint32_t> index(3, 903, 301, 304);
+
+  TreeArcIndex<uint32_t> index(3, 903, 301, 304, kernel.get());
   std::vector<double> potentials(304, 10);
   potentials[0] = potentials[1] = potentials[2] = 0;
   CostThreadPool pool(1);
   using Search = ParallelEnteringArcSearch<uint16_t, uint32_t, double>;
-  Search search(3, 301, 903, potentials.data(), costs, &index, pool);
+  Search search(3, 301, 903, potentials.data(), *kernel, &index, pool);
   ASSERT_EQ(search.blockCount(), 2);
   EXPECT_EQ(search.describeBlock(0).count, 2);
   EXPECT_EQ(search.describeBlock(1).count, 1);
@@ -62,33 +64,30 @@ TEST(EnteringArcSearchTest, SparseBlocksSkipHolesAndRefreshTreeMembership) {
   const auto first = search.describeBlock(0);
   search.prepareCosts(first, scratch);
 
-  index.insertTreeArc(0);
-  search.onSparseTreeInsert(0);
+  index.insertTreeArc(0, 0);
   EXPECT_EQ(search.scanPreparedBlock(first, scratch).best_arc, 97);
+  EXPECT_EQ(search.scanPreparedBlock(first, scratch).position, 1);
   index.eraseTreeArc(0);
-  search.onSparseTreeErase(0);
   EXPECT_EQ(search.scanPreparedBlock(first, scratch).best_arc, 0);
 
   // A changed target potential must be gathered again without preparing costs.
   potentials[3 + 97] = 15;
   EXPECT_EQ(search.scanPreparedBlock(first, scratch).best_arc, 97);
-  index.insertTreeArc(97);
-  search.onSparseTreeInsert(97);
+  const auto winner = search.scanPreparedBlock(first, scratch);
+  index.insertTreeArc(winner.best_arc, winner.position);
   EXPECT_EQ(search.scanPreparedBlock(first, scratch).best_arc, 0);
   index.eraseTreeArc(97);
-  search.onSparseTreeErase(97);
   potentials[3 + 97] = 10;
 
   // The compact mask is reused even though the next target is column 300.
   const auto last = search.describeBlock(1);
   search.prepareCosts(last, scratch);
   EXPECT_EQ(search.scanPreparedBlock(last, scratch).best_arc, 902);
-  index.insertTreeArc(902);
-  search.onSparseTreeInsert(902);
+  index.insertTreeArc(902, 0);
   EXPECT_FALSE(search.scanPreparedBlock(last, scratch).found);
   search.resetSearch(902);
   EXPECT_EQ(search.nextBlock(), 1);
-  EXPECT_EQ(search.findEnteringArc(), 0);
+  EXPECT_EQ(search.findEnteringArc().value().id, 0);
 }
 
 TEST(EnteringArcSearchTest, SparsePricingCountsStoredArcsAcrossRows) {
@@ -103,29 +102,31 @@ TEST(EnteringArcSearchTest, SparsePricingCountsStoredArcsAcrossRows) {
   values[0] = 9;
   values[10] = 3;
   values[11] = 1;
-  auto kernel = std::make_shared<SparseCostKernel>(rows, cols, offsets, columns, values);
-  auto costs = CostProvider::FromKernel(kernel, rows, cols);
+  auto kernel =
+      std::make_shared<SparseCostKernel>(rows, cols, offsets, columns, values);
+
   std::vector<double> potentials(rows + cols);
   potentials.back() = 10;
   CostThreadPool pool(1);
   ParallelEnteringArcSearch<uint32_t, uint32_t, double> search(
-      rows, cols, rows * cols, potentials.data(), costs, nullptr, pool);
+      rows, cols, rows * cols, potentials.data(), *kernel, nullptr, pool);
 
   // The first improving arc loses to a better one in the same pricing group.
-  EXPECT_EQ(search.findEnteringArc(), 11 * cols - 1);
+  EXPECT_EQ(search.findEnteringArc().value().id, 11 * cols - 1);
   EXPECT_EQ(search.nextBlock(), 11);
-  EXPECT_EQ(search.findEnteringArc(), 12 * cols - 1);
+  EXPECT_EQ(search.findEnteringArc().value().id, 12 * cols - 1);
 
   // A full cycle from row 127 ends with a partial group including row 126.
   search.resetSearch(127 * cols + cols - 1);
   potentials[126] = -12;
   potentials[0] = potentials[10] = potentials[11] = 10;
-  ASSERT_EQ(search.findEnteringArc(), 127 * cols - 1);
+  ASSERT_EQ(search.findEnteringArc().value().id, 127 * cols - 1);
   potentials[126] = 0;
   EXPECT_FALSE(search.findEnteringArc().has_value());
 }
 
-TEST(EnteringArcSearchTest, ParallelSparseSearchFindsUniqueArcAndStopsAtOptimum) {
+TEST(EnteringArcSearchTest,
+     ParallelSparseSearchFindsUniqueArcAndStopsAtOptimum) {
   constexpr uint32_t rows = 256;
   constexpr uint32_t cols = 1024;
   std::vector<int64_t> offsets(rows + 1);
@@ -135,28 +136,27 @@ TEST(EnteringArcSearchTest, ParallelSparseSearchFindsUniqueArcAndStopsAtOptimum)
   values[200] = 1;
   auto kernel =
       std::make_shared<SparseCostKernel>(rows, cols, offsets, columns, values);
-  auto costs = CostProvider::FromKernel(kernel, rows, cols);
-  TreeArcIndex<uint32_t> index(rows, rows * cols, cols, rows + cols);
+
+  TreeArcIndex<uint32_t> index(rows, rows * cols, cols, rows + cols,
+                               kernel.get());
   std::vector<double> potentials(rows + cols, 0);
   potentials.back() = 5;
   CostThreadPool pool(4);
   ParallelEnteringArcSearch<uint32_t, uint32_t, double> search(
-      rows, cols, rows * cols, potentials.data(), costs, &index, pool);
+      rows, cols, rows * cols, potentials.data(), *kernel, &index, pool);
 
   // Only row 200 has a negative reduced cost (1 + 0 - 5 = -4).
-  ASSERT_EQ(search.findEnteringArc(), 200 * cols + cols - 1);
+  ASSERT_EQ(search.findEnteringArc().value().id, 200 * cols + cols - 1);
 
   // After that arc enters the basis, no eligible improving arc remains.
-  index.insertTreeArc(200 * cols + cols - 1);
-  search.onSparseTreeInsert(200 * cols + cols - 1);
+  index.insertTreeArc(200 * cols + cols - 1, 0);
   EXPECT_FALSE(search.findEnteringArc().has_value());
 }
 
 TEST(EnteringArcSearchTest, BlockSizeScalesWithPricingLanes) {
   constexpr uint32_t rows = 8192;
   constexpr uint32_t columns = 8192;
-  const auto costs = CostProvider::FromKernel(std::make_shared<IndexedCosts>(),
-                                              rows, columns);
+  const IndexedCosts costs;
   const std::vector<double> potentials(rows + columns);
   for (const auto& [lanes, expected] :
        {std::pair{8u, 512u}, std::pair{16u, 256u}, std::pair{32u, 128u}}) {
@@ -171,7 +171,7 @@ TEST(EnteringArcSearchTest, BlockSizeScalesWithPricingLanes) {
 TEST(EnteringArcSearchTest, BlocksCoverRowsIncludingPartialTails) {
   // Given two rows that each end in a partial block
   std::vector<double> values(2 * 130, 1);
-  auto costs = CostProvider::FromMatrix(values.data(), 2, 130);
+  auto costs = DenseCost(values.data(), 2, 130);
   std::vector<double> potentials(132);
   CostThreadPool pool(1);
   ParallelEnteringArcSearch<uint16_t, uint32_t, double> search(
@@ -197,7 +197,7 @@ TEST(EnteringArcSearchTest, BlocksCoverRowsIncludingPartialTails) {
 TEST(EnteringArcSearchTest, IgnoresNegativeReducedCostWithinTolerance) {
   // The target potential exceeds the cost by one representable step.
   const double matrix[] = {1.0};
-  auto costs = CostProvider::FromMatrix(matrix, 1, 1);
+  auto costs = DenseCost(matrix, 1, 1);
   const double potentials[] = {0.0, std::nextafter(1.0, 2.0)};
   CostThreadPool pool(1);
   ParallelEnteringArcSearch<uint16_t, uint32_t, double> search(
@@ -211,12 +211,12 @@ TEST(EnteringArcSearchTest, IgnoresNegativeReducedCostWithinTolerance) {
 TEST(EnteringArcSearchTest, ReusedResultsDoNotLeakCandidatesIntoLaterSearches) {
   // Given a search that already found an entering arc
   const double matrix[] = {0, 1, 2};
-  auto costs = CostProvider::FromMatrix(matrix, 1, 3);
+  auto costs = DenseCost(matrix, 1, 3);
   double potentials[] = {0, 10, 10, 10};
   CostThreadPool pool(2);
   ParallelEnteringArcSearch<uint16_t, uint32_t, double> search(
       1, 3, 3, potentials, costs, nullptr, pool);
-  ASSERT_EQ(search.findEnteringArc(), 0);
+  ASSERT_EQ(search.findEnteringArc().value().id, 0);
 
   // When searching again with no negative reduced costs
   potentials[1] = potentials[2] = potentials[3] = 0;

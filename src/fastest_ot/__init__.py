@@ -53,10 +53,12 @@ from .native_costs import NativeCostKernel
 
 
 def build_sparse_cost_kernel(costs):
-    """Copy a SciPy CSR or COO cost matrix. Missing routes are forbidden.
+    """Build a kernel from a SciPy CSR or COO cost matrix. Missing routes are forbidden.
 
     Stored zeros are allowed. Each route must have one finite, nonnegative
-    cost. Pass the resulting kernel to DenseNetworkSimplex.
+    cost. Sorted CSR with contiguous float64 costs and int32 or int64 indices
+    is borrowed. Keep the buffers unchanged while the kernel or solver is in use.
+    COO conversion, sorting and incompatible buffers require copies.
     """
     import numpy as np
     from _fastest_ot import _build_csr_kernel
@@ -74,7 +76,15 @@ def build_sparse_cost_kernel(costs):
             raise ValueError("sparse route coordinates must be unique")
     if not costs.has_sorted_indices:
         costs = costs.sorted_indices()
-    return _build_csr_kernel(*costs.shape, costs.indptr, costs.indices, costs.data)
+
+    def indices(array):
+        dtype = array.dtype if array.dtype in (np.int32, np.int64) else np.int64
+        return np.require(array, dtype=dtype, requirements=["C", "A"])
+
+    values = np.require(costs.data, dtype=np.float64, requirements=["C", "A"])
+    return _build_csr_kernel(
+        *costs.shape, indices(costs.indptr), indices(costs.indices), values
+    )
 
 
 def get_include():
