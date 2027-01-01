@@ -141,18 +141,17 @@ def test_transport_matrix():
     print("✓ test_transport_matrix PASSED")
 
 
+def rectangular_transport(seed=42):
+    rng = np.random.default_rng(seed)
+    sources = rng.random(10)
+    targets = np.full(12, -sources.sum() / 12)
+    return sources, targets, rng.random((10, 12))
+
+
 def test_larger_problem():
     """Test with a larger rectangular problem"""
-    num_sources, num_targets = 10, 12
-    np.random.seed(42)
-    
-    # Random supplies and demands (balanced)
-    sources = np.random.rand(num_sources)
-    targets = -sources.sum() / num_targets * np.ones(num_targets)
-    
-    # Random costs
-    costs = np.random.rand(num_sources, num_targets)
-    
+    sources, targets, costs = rectangular_transport()
+    num_sources, num_targets = costs.shape
     solver = _fastest_ot.DenseNetworkSimplex(sources, targets, costs)
     assert (solver.n1(), solver.n2()) == (num_sources, num_targets)
     status = solver.run()

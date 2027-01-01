@@ -31,12 +31,15 @@ Scanning through the code, I identified the following flaws in the current POT i
 
 ## What?
 
-This project can be seen as a clean-sheet reimplementation of the network simplex algorithms that aims at addressing these deficiencies. We aim at providing two solvers:
+This project reimplements the network simplex algorithm from scratch to address
+these limitations. We provide two solvers:
 
-1. A dense solver when arcs have no capacity constraints.
-2. A sparse solver for the situation when many arcs have empty capacity (or prohibitively high costs).
+1. A dense solver for problems without arc capacity constraints.
+2. A sparse solver for problems where many arcs have zero capacity or
+   prohibitively high costs.
 
-The dense solver supports eager and lazy modes. Lazy mode avoids the `O(N*M)` memory cost by using a sparse representation of the flow matrix and computing costs on the fly. The separate sparse-graph solver remains planned.
+The dense solver supports eager and lazy modes. Lazy mode avoids the
+`O(N*M)` memory cost by storing flows sparsely and computing costs on demand.
 
 ## Current Benchmark Numbers
 
@@ -89,7 +92,6 @@ If you would like to contribute, here is the set of features up for consideratio
 - [ ] Provide a utility function to perform arc mixing
 - [ ] Provide functionality to compact the cost matrix to remove nodes with zero supply/demand
 - [ ] Provide functionality for warm start
-- [ ] Implement the sparse solver
 - [ ] Implement integer/float costs and flows
 - [ ] Add the Leq/Geq solvers for unbalanced problems (these were also broken in the original implementation)
 
@@ -126,6 +128,10 @@ After building, run the Python binding checks with:
 
 ```sh
 PYTHONPATH="$PWD/build:$PWD/src" python3 tests/python_bindings_test.py
+
+# Sparse reference tests use SciPy and POT with sparse EMD support.
+python3 -m pip install scipy 'POT>=0.9.7' pytest
+PYTHONPATH="$PWD/build:$PWD/src" python3 -m pytest -q tests/sparse_costs_test.py
 ```
 
 ### Platform support
@@ -244,9 +250,36 @@ Create a solver instance. The lengths of `sources` and `targets` determine the p
 
 **`DenseNetworkSimplex(sources, targets, kernel)`**
 
-Create a lazy solver using a pre-built cost kernel from `build_cost_kernel()` or
+Create a solver using a kernel from `build_cost_kernel()`, `build_sparse_cost_kernel()` or
 `NativeCostKernel`. For coordinate kernels, `len(sources)` and `len(targets)`
 must match the kernel's source and target counts.
+
+**`build_sparse_cost_kernel(costs)`**
+
+Pass a two-dimensional SciPy CSR or COO matrix or array. Only stored routes
+are allowed. An explicitly stored zero is a free route. Converting a dense
+array to CSR can drop these zeros. Supply each route once, with a finite,
+nonnegative cost.
+
+The kernel borrows sorted CSR buffers with contiguous, aligned `float64` costs
+and `int32` or `int64` indices. It keeps the arrays alive. Leave them unchanged
+while the kernel or a solver uses them. COO conversion, sorting unsorted rows,
+and converting incompatible buffers require copies.
+
+```python
+import numpy as np
+from scipy.sparse import coo_array
+from fastest_ot import DenseNetworkSimplex, ProblemType, build_sparse_cost_kernel
+
+costs = coo_array(([0., 3., 1.], ([0, 0, 1], [0, 1, 1])), shape=(2, 2))
+kernel = build_sparse_cost_kernel(costs)
+solver = DenseNetworkSimplex(np.array([.6, .4]), np.array([-.5, -.5]), kernel)
+if solver.run() == ProblemType.OPTIMAL.value:
+    print(solver.objective_value())  # 0.7
+```
+
+Even balanced weights can give `ProblemType.INFEASIBLE.value` if the allowed
+routes cannot carry the required mass.
 
 **`build_cost_kernel(source_coords, target_coords, metric="euclidean")`**
 

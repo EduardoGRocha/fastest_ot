@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "../utils/mapped_buffer.h"
-#include "fastest_ot/cost_provider.h"
 #include "fastest_ot/costs.h"
 #include "fastest_ot/dense_network_simplex.h"
 #include "fastest_ot/full_bipartitegraph.h"
@@ -37,20 +36,18 @@ inline uint64_t _checkedArcCount(size_t n, size_t m) {
 
 /// Run the solver with the selected node and arc index types.
 template <typename NodeT, typename ArcT>
-double _runSolver(const double* sources, const double* targets,
-                  CostProvider provider, int maxIters) {
+double _runSolver(const double* sources, const double* targets, size_t n,
+                  size_t m, std::shared_ptr<CostKernel> kernel, int maxIters) {
   using Graph = FullBipartiteDigraph<NodeT, ArcT>;
   using Simplex = DenseNetworkSimplex<Graph, double, double, NodeT, ArcT>;
 
-  const auto n = provider.numSources();
-  const auto m = provider.numTargets();
   Graph graph(n, m);
 
   // Negate targets: the solver expects negative supply values for demand nodes.
   std::vector<double> targetsNeg(m);
   for (size_t i = 0; i < m; ++i) targetsNeg[i] = -targets[i];
 
-  Simplex net(graph, sources, targetsNeg.data(), std::move(provider));
+  Simplex net(graph, sources, targetsNeg.data(), std::move(kernel));
 
   int ret = net.run(static_cast<uint64_t>(maxIters));
   if (ret != net.OPTIMAL) {
@@ -80,9 +77,10 @@ double _runSolver(const double* sources, const double* targets,
  * _runSolver.
  */
 inline double _dispatchSolver(const double* sources, const double* targets,
-                              CostProvider provider, int maxIters) {
-  const auto n = provider.numSources();
-  const auto m = provider.numTargets();
+                              size_t n, size_t m,
+                              std::shared_ptr<CostKernel> kernel,
+                              int maxIters) {
+  if (!kernel) throw std::invalid_argument("cost kernel must not be null");
   const auto numNodes = n + m;
   const auto numArcs = _checkedArcCount(n, m);
   if (!sources || !targets) {
@@ -98,20 +96,20 @@ inline double _dispatchSolver(const double* sources, const double* targets,
   // uint16_t nodes / uint32_t arcs (small problems)
   if (requiredNodeCount <= std::numeric_limits<uint16_t>::max() &&
       requiredArcCount <= std::numeric_limits<uint32_t>::max()) {
-    return _runSolver<uint16_t, uint32_t>(sources, targets,
-                                          std::move(provider), maxIters);
+    return _runSolver<uint16_t, uint32_t>(sources, targets, n, m,
+                                          std::move(kernel), maxIters);
   }
   // uint32_t nodes / uint32_t arcs (medium problems)
   if (requiredNodeCount <= std::numeric_limits<uint32_t>::max() &&
       requiredArcCount <= std::numeric_limits<uint32_t>::max()) {
-    return _runSolver<uint32_t, uint32_t>(sources, targets,
-                                          std::move(provider), maxIters);
+    return _runSolver<uint32_t, uint32_t>(sources, targets, n, m,
+                                          std::move(kernel), maxIters);
   }
   // uint32_t nodes / uint64_t arcs (large problems)
   if (requiredNodeCount <= std::numeric_limits<uint32_t>::max() &&
       requiredArcCount <= std::numeric_limits<uint64_t>::max()) {
-    return _runSolver<uint32_t, uint64_t>(sources, targets,
-                                          std::move(provider), maxIters);
+    return _runSolver<uint32_t, uint64_t>(sources, targets, n, m,
+                                          std::move(kernel), maxIters);
   }
   throw std::invalid_argument("Problem size too large: n=" + std::to_string(n) +
                               ", m=" + std::to_string(m) +
@@ -138,8 +136,8 @@ inline double _dispatchSolver(const double* sources, const double* targets,
 inline double solve_ot_fastest(size_t n, size_t m, const double* sources,
                                const double* targets, const double* costs,
                                int maxIters = UNLIMITED_ITERATIONS) {
-  return detail::_dispatchSolver(sources, targets,
-                                 CostProvider::FromMatrix(costs, n, m),
+  return detail::_dispatchSolver(sources, targets, n, m,
+                                 std::make_shared<DenseCost>(costs, n, m),
                                  maxIters);
 }
 
@@ -189,9 +187,8 @@ inline double solve_ot_fastest_lazy(size_t n, size_t m, const double* sources,
                                     const double* targets,
                                     std::shared_ptr<CostKernel> kernel,
                                     int maxIters = UNLIMITED_ITERATIONS) {
-  return detail::_dispatchSolver(
-      sources, targets, CostProvider::FromKernel(std::move(kernel), n, m),
-      maxIters);
+  return detail::_dispatchSolver(sources, targets, n, m, std::move(kernel),
+                                 maxIters);
 }
 
 /**

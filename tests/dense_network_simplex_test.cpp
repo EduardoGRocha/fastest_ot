@@ -1,3 +1,5 @@
+#include "fastest_ot/dense_network_simplex.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -11,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#include "fastest_ot/dense_network_simplex.h"
 #include "fastest_ot/full_bipartitegraph.h"
+#include "fastest_ot/sparse_costs.h"
 
 namespace fastest_ot {
 namespace {
@@ -20,6 +22,25 @@ namespace {
 using SmallGraph = FullBipartiteDigraph<uint16_t, uint32_t>;
 using SmallSolver =
     DenseNetworkSimplex<SmallGraph, double, double, uint16_t, uint32_t>;
+
+TEST(SparseCostsTest, MissingRoutesCanPreventBalancedTransport) {
+  const std::vector<int64_t> offsets{0, 2, 3};
+  const std::vector<int64_t> columns{0, 1, 1};
+  const std::vector<double> costs{0, 3, 1};
+  auto kernel =
+      std::make_shared<SparseCostKernel>(2, 2, offsets, columns, costs);
+  const double targets[] = {-.5, -.5};
+  const double feasible[] = {.6, .4};
+  const double blocked[] = {.4, .6};
+
+  SmallSolver allowed(SmallGraph(2, 2), feasible, targets, kernel);
+  SmallSolver infeasible(SmallGraph(2, 2), blocked, targets, kernel);
+
+  ASSERT_EQ(allowed.run(100), SmallSolver::OPTIMAL);
+  EXPECT_NEAR(allowed.totalCost(), .7, 1e-12);
+  EXPECT_EQ(allowed.flow(2), 0);
+  EXPECT_EQ(infeasible.run(100), SmallSolver::INFEASIBLE);
+}
 
 struct TinyTransportCase {
   uint16_t numSources;
@@ -53,12 +74,12 @@ TEST_P(TinyTransportTest, SolvesWithExpectedCostAndMarginals) {
       out[offset] = TinyTransportCost(row, firstColumn + offset);
     }
   };
-  auto costs = lazy
-                   ? CostProvider::FromKernel(
-                         std::make_shared<CallbackKernel>(slice, nullptr, 5.0),
-                         numSources, numTargets)
-                   : CostProvider::FromMatrix(matrix.data(), numSources,
-                                              numTargets);
+  std::shared_ptr<CostKernel> costs;
+  if (lazy) {
+    costs = std::make_shared<CallbackKernel>(slice, nullptr, 5.0);
+  } else {
+    costs = std::make_shared<DenseCost>(matrix.data(), numSources, numTargets);
+  }
   SmallSolver solver(SmallGraph(numSources, numTargets), sources.data(),
                      targets.data(), std::move(costs));
 
@@ -126,13 +147,14 @@ TEST(SimplexPivotTest, ResumedPivotsMatchExhaustiveAssignmentAndDualBounds) {
       std::copy_n(static_cast<const double*>(context) + row * 4 + col, count,
                   out);
     };
-    auto provider =
-        lazy ? CostProvider::FromKernel(
-                   std::make_shared<CallbackKernel>(
-                       slice, nullptr, nullptr, const_cast<double*>(matrix)),
-                   4, 4)
-             : CostProvider::FromMatrix(matrix, 4, 4);
-    SmallSolver solver(SmallGraph(4, 4), sources, targets, std::move(provider));
+    std::shared_ptr<CostKernel> costs;
+    if (lazy) {
+      costs = std::make_shared<CallbackKernel>(slice, nullptr, nullptr,
+                                               const_cast<double*>(matrix));
+    } else {
+      costs = std::make_shared<DenseCost>(matrix, 4, 4);
+    }
+    SmallSolver solver(SmallGraph(4, 4), sources, targets, std::move(costs));
 
     // When running one pivot
     auto status = solver.run(1);

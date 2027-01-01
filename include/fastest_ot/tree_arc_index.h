@@ -3,36 +3,50 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <variant>
 #include <vector>
 
+#include "costs.h"
 #include "dense_bipartite_layout.h"
 
 namespace fastest_ot {
+
+// A solver arc ID and the lane used to mask it in its source row.
+template <typename ArcT>
+struct PricedArc {
+  ArcT id;
+  uint32_t position;
+};
 
 // Sparse per-source membership of the uncapacitated simplex basis. Real arcs
 // use the existing small-buffer representation; artificial arcs use flat bytes.
 template <typename ArcT>
 class TreeArcIndex {
+  // Stored positions fit in 32 bits even when arc IDs need 64 bits.
+  using Position = uint32_t;
+
  public:
   // ---- Small-buffer inline storage for real-arc entries -------------------
 
   struct SmallBuf {
     static constexpr int INLINE_CAP =
-        (sizeof(std::vector<ArcT>) - sizeof(int8_t)) / sizeof(ArcT);
+        (sizeof(std::vector<Position>) - sizeof(int8_t)) / sizeof(Position);
     static_assert(INLINE_CAP > 0,
-                  "ArcT is too large to fit any inline entries");
+                  "Position is too large to fit any inline entries");
     static_assert(INLINE_CAP <= 127, "INLINE_CAP overflows int8_t");
-    // data first so ArcT alignment requires no leading padding;
-    // int8_t size at the end keeps the struct within sizeof(std::vector<ArcT>).
-    std::array<ArcT, INLINE_CAP> data{};
+    // data first so Position alignment requires no leading padding;
+    // int8_t size at the end keeps the struct within
+    // sizeof(std::vector<Position>).
+    std::array<Position, INLINE_CAP> data{};
     int8_t size = 0;
   };
-  static_assert(sizeof(SmallBuf) <= sizeof(std::vector<ArcT>),
-                "SmallBuf must not exceed the size of std::vector<ArcT>");
+  static_assert(sizeof(SmallBuf) <= sizeof(std::vector<Position>),
+                "SmallBuf must not exceed the size of std::vector<Position>");
 
-  using Entry = std::variant<SmallBuf, std::vector<ArcT>>;
+  using Entry = std::variant<SmallBuf, std::vector<Position>>;
 
   // ---- Construction -------------------------------------------------------
 
@@ -44,10 +58,12 @@ class TreeArcIndex {
    * @param numTargets    Number of target nodes; used to recover source from
    *                      arc ID: source = arc / numTargets.
    * @param numArtificial Number of artificial arcs (allArcNum - arcNumber).
+   * @param costs Borrowed for CSR position-to-column lookups during pivots.
    */
-  TreeArcIndex(int numSources, ArcT arcNumber, int numTargets,
-               ArcT numArtificial)
-      : _entries(numSources),
+  TreeArcIndex(int numSources, ArcT arcNumber, uint32_t numTargets,
+               ArcT numArtificial, const CostKernel* costs = nullptr)
+      : _columns(costs && costs->hasExplicitColumns() ? costs : nullptr),
+        _entries(numSources),
         _arcNumber(arcNumber),
         _numTargets(numTargets),
         _artificial(numArtificial, 0) {}
@@ -59,13 +75,24 @@ class TreeArcIndex {
    */
   void insertTreeArc(ArcT arc) {
     if (arc >= _arcNumber) {
-      assert(_artificial[arc - _arcNumber] != 1 && "arc already TREE");
+      assert(!_artificial[arc - _arcNumber] && "arc already TREE");
       _artificial[arc - _arcNumber] = 1;
       return;
     }
-    const auto src = detail::denseSourceIndex(arc, _numTargets);
-    assert(!_inEntry(_entries[src], arc) && "arc already TREE");
-    _addToEntry(_entries[src], arc);
+    if (_columns)
+      throw std::invalid_argument("CSR insertion needs a row position");
+    insertTreeArc(arc, static_cast<uint32_t>(arc % _numTargets));
+  }
+
+  // Pricing and warm start already know the stored position of the winner.
+  void insertTreeArc(ArcT arc, uint32_t position) {
+    const auto row = detail::denseSourceIndex(arc, _numTargets);
+    assert(arc < _arcNumber);
+    assert(!_columns || position < _columns->rowColumns(row).size());
+    assert((_columns ? _columns->rowColumns(row)[position] : position) ==
+           arc % _numTargets);
+    assert(!isTree(arc));
+    _addToEntry(_entries[row], position);
   }
 
   /**
@@ -78,7 +105,9 @@ class TreeArcIndex {
       return;
     }
     const auto src = detail::denseSourceIndex(arc, _numTargets);
-    _removeFromEntry(_entries[src], arc);
+    const auto lane = _entryIndex(src, arc % _numTargets);
+    assert(lane.has_value());
+    _eraseAt(_entries[src], *lane);
   }
 
   // ---- Queries ------------------------------------------------------------
@@ -87,32 +116,35 @@ class TreeArcIndex {
   [[nodiscard]] bool isTree(ArcT arc) const {
     if (arc >= _arcNumber) return _artificial[arc - _arcNumber] == 1;
     const auto src = detail::denseSourceIndex(arc, _numTargets);
-    return _inEntry(_entries[src], arc);
+    return _entryIndex(src, arc % _numTargets).has_value();
   }
 
   /** @brief Alias for isTree(); kept for backward compatibility. */
   [[nodiscard]] bool contains(ArcT arc) const { return isTree(arc); }
 
   /**
-   * @brief Return a view of all TREE arcs for the given real source.
-   *        The span is invalidated by any subsequent mutation.
-   *        Asserts (via .at()) if src is out of range.
+   * @brief Return row-local positions (dense columns or CSR offsets) of tree
+   * arcs. The span is invalidated by any subsequent mutation. Asserts (via
+   * .at()) if src is out of range.
    */
-  [[nodiscard]] std::span<const ArcT> treeArcsForSource(int src) const {
+  [[nodiscard]] std::span<const Position> treePositionsForSource(
+      int src) const {
     return _spanOf(_entries.at(src));
   }
 
  private:
+  // The solver owns the kernel for the entire lifetime of this index.
+  const CostKernel* _columns = nullptr;
   std::vector<Entry> _entries;  // TREE arcs per real source
   ArcT _arcNumber = 0;
-  int _numTargets = 0;
+  uint32_t _numTargets = 0;
   std::vector<uint8_t> _artificial;  // 0=non-tree, 1=tree per artificial arc
 
   // ---- Internal helpers ---------------------------------------------------
 
-  static std::span<const ArcT> _spanOf(const Entry& e) {
+  static std::span<const Position> _spanOf(const Entry& e) {
     return std::visit(
-        [](const auto& storage) -> std::span<const ArcT> {
+        [](const auto& storage) -> std::span<const Position> {
           using Storage = std::decay_t<decltype(storage)>;
           if constexpr (std::is_same_v<Storage, SmallBuf>)
             return {storage.data.data(),
@@ -123,46 +155,38 @@ class TreeArcIndex {
         e);
   }
 
-  static bool _inEntry(const Entry& entry, ArcT arc) {
-    for (ArcT treeArc : _spanOf(entry))
-      if (treeArc == arc) return true;
-    return false;
+  std::optional<size_t> _entryIndex(size_t row, uint32_t column) const {
+    const auto positions = _spanOf(_entries[row]);
+    const auto columns = _columns ? _columns->rowColumns(row) : CsrIndices{};
+    for (size_t i = 0; i < positions.size(); ++i) {
+      const auto pos = positions[i];
+      if ((_columns ? columns[pos] : pos) == column) return i;
+    }
+    return std::nullopt;
   }
 
-  static void _addToEntry(Entry& entry, ArcT arc) {
+  static void _addToEntry(Entry& entry, Position position) {
     if (auto* sb = std::get_if<SmallBuf>(&entry)) {
       if (sb->size < SmallBuf::INLINE_CAP) {
-        sb->data[sb->size++] = arc;
+        sb->data[sb->size++] = position;
         return;
       }
-      std::vector<ArcT> vec(sb->data.begin(),
-                            sb->data.begin() + SmallBuf::INLINE_CAP);
-      vec.push_back(arc);
+      std::vector<Position> vec(sb->data.begin(),
+                                sb->data.begin() + SmallBuf::INLINE_CAP);
+      vec.push_back(position);
       entry = std::move(vec);
     } else {
-      std::get<std::vector<ArcT>>(entry).push_back(arc);
+      std::get<std::vector<Position>>(entry).push_back(position);
     }
   }
 
-  static void _removeFromEntry(Entry& entry, ArcT arc) {
-    if (auto* sb = std::get_if<SmallBuf>(&entry)) {
-      for (int i = 0; i < sb->size; ++i) {
-        if (sb->data[i] == arc) {
-          sb->data[i] = sb->data[--sb->size];
-          return;
-        }
-      }
-      assert(false && "arc not found in SmallBuf");
+  static void _eraseAt(Entry& entry, size_t i) {
+    if (auto* small = std::get_if<SmallBuf>(&entry)) {
+      small->data[i] = small->data[--small->size];
     } else {
-      auto& vec = std::get<std::vector<ArcT>>(entry);
-      for (std::size_t i = 0; i < vec.size(); ++i) {
-        if (vec[i] == arc) {
-          vec[i] = vec.back();
-          vec.pop_back();
-          return;
-        }
-      }
-      assert(false && "arc not found in vector");
+      auto& positions = std::get<std::vector<Position>>(entry);
+      positions[i] = positions.back();
+      positions.pop_back();
     }
   }
 };

@@ -26,6 +26,7 @@
 #include "fastest_ot/costs.h"
 #include "fastest_ot/dense_network_simplex.h"
 #include "fastest_ot/full_bipartitegraph.h"
+#include "fastest_ot/sparse_costs.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -121,6 +122,7 @@ class PythonSolverBase {
       nb::ndarray<double, nb::shape<-1>, nb::c_contig> output) = 0;
   virtual nb::tuple flowMatrix() const = 0;
   virtual std::vector<double> potentials() const = 0;
+  virtual uint64_t pivotCount() const = 0;
   virtual double objectiveValue() const = 0;
   virtual int numSources() const = 0;
   virtual int numTargets() const = 0;
@@ -140,13 +142,13 @@ class PythonSolverImpl : public PythonSolverBase {
 
  public:
   PythonSolverImpl(int numSources, int numTargets, const double* sources,
-                   const double* targets, CostProvider provider)
+                   const double* targets, std::shared_ptr<CostKernel> kernel)
       : numSources_(numSources),
         numTargets_(numTargets),
         lastStatus_(Solver::MAX_ITER_REACHED) {
     Graph graph(static_cast<NodeT>(numSources), static_cast<NodeT>(numTargets));
-    solver_ = std::make_unique<Solver>(graph, sources, targets,
-                                       std::move(provider));
+    solver_ =
+        std::make_unique<Solver>(graph, sources, targets, std::move(kernel));
   }
 
   int run(uint64_t maxIterations) override {
@@ -211,6 +213,7 @@ class PythonSolverImpl : public PythonSolverBase {
     return result;
   }
 
+  uint64_t pivotCount() const override { return solver_->pivotCount(); }
   double objectiveValue() const override { return solver_->totalCost(); }
 
   int numSources() const override { return numSources_; }
@@ -252,30 +255,32 @@ class PythonSolver {
     return {static_cast<int>(sourceCount), static_cast<int>(targetCount)};
   }
 
-  void _initialize(int numSources, int numTargets, CostProvider provider) {
+  void _initialize(int numSources, int numTargets,
+                   std::shared_ptr<CostKernel> kernel) {
     const uint64_t numNodes = static_cast<uint64_t>(numSources) + numTargets;
     const uint64_t numArcs = static_cast<uint64_t>(numSources) * numTargets;
     const uint64_t requiredNodeCount = numNodes + 2;
     const uint64_t requiredArcCount = numArcs + 2 * requiredNodeCount;
     if (numNodes >= static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
         numNodes > std::numeric_limits<uint32_t>::max() / 2 ||
-        (!provider.needsScratch() &&
-         numArcs > std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double))) {
+        (costs_.is_valid() &&
+         numArcs >
+             std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double))) {
       throw std::overflow_error("problem dimensions exceed supported limits");
     }
     if (requiredNodeCount <= std::numeric_limits<uint16_t>::max() &&
         requiredArcCount <= std::numeric_limits<uint32_t>::max()) {
       impl_ = std::make_unique<PythonSolverImpl<uint16_t, uint32_t>>(
           numSources, numTargets, sources_.data(), targets_.data(),
-          std::move(provider));
+          std::move(kernel));
     } else if (requiredArcCount <= std::numeric_limits<uint32_t>::max()) {
       impl_ = std::make_unique<PythonSolverImpl<uint32_t, uint32_t>>(
           numSources, numTargets, sources_.data(), targets_.data(),
-          std::move(provider));
+          std::move(kernel));
     } else {
       impl_ = std::make_unique<PythonSolverImpl<uint32_t, uint64_t>>(
           numSources, numTargets, sources_.data(), targets_.data(),
-          std::move(provider));
+          std::move(kernel));
     }
   }
 
@@ -285,12 +290,13 @@ class PythonSolver {
     const auto [numSources, numTargets] = _dimensions();
     if (costs.shape(0) != static_cast<size_t>(numSources) ||
         costs.shape(1) != static_cast<size_t>(numTargets)) {
-      throw std::invalid_argument("costs shape must match the source and target counts");
+      throw std::invalid_argument(
+          "costs shape must match the source and target counts");
     }
     nb::gil_scoped_release release;
     _initialize(
         numSources, numTargets,
-        CostProvider::FromMatrix(costs_.data(), numSources, numTargets));
+        std::make_shared<DenseCost>(costs_.data(), numSources, numTargets));
   }
 
   PythonSolver(Vector sources, Vector targets, const PythonCostKernel& kernel)
@@ -305,9 +311,7 @@ class PythonSolver {
     }
     auto nativeKernel = kernel.kernel();
     nb::gil_scoped_release release;
-    _initialize(numSources, numTargets,
-                CostProvider::FromKernel(std::move(nativeKernel), numSources,
-                                         numTargets));
+    _initialize(numSources, numTargets, std::move(nativeKernel));
   }
 
   int run(uint64_t maxIterations = 0) {
@@ -334,6 +338,10 @@ class PythonSolver {
   std::vector<double> potentials() const {
     auto lock = _lock();
     return impl_->potentials();
+  }
+  uint64_t pivotCount() const {
+    auto lock = _lock();
+    return impl_->pivotCount();
   }
   double objectiveValue() const {
     auto lock = _lock();
@@ -369,6 +377,34 @@ NB_MODULE(_fastest_ot, m) {
       .def(nb::init<uintptr_t, std::optional<double>, uintptr_t, nb::object>(),
            "address"_a, "max_cost"_a.none(), "user_data"_a = 0,
            "owners"_a = nb::tuple());
+
+  // Keep the exact buffers alive, including any arrays normalized by Python.
+  // The solver already keeps the returned Python kernel alive.
+  using Indices = nb::ndarray<nb::numpy, nb::ro, nb::shape<-1>, nb::c_contig>;
+  using Values =
+      nb::ndarray<nb::numpy, const double, nb::shape<-1>, nb::c_contig>;
+  m.def(
+      "_build_csr_kernel",
+      [](size_t rows, size_t cols, Indices offsets, Indices indices,
+         Values values) {
+        const auto view = [](const Indices& array) -> CsrIndices {
+          if (array.dtype() == nb::dtype<int32_t>())
+            return std::span(static_cast<const int32_t*>(array.data()),
+                             array.size());
+          if (array.dtype() == nb::dtype<int64_t>())
+            return std::span(static_cast<const int64_t*>(array.data()),
+                             array.size());
+          throw std::invalid_argument("CSR indices must be int32 or int64");
+        };
+        nb::gil_scoped_release release;
+        auto kernel = std::make_shared<SparseCostKernel>(
+            SparseCostKernel::Borrow{}, rows, cols, view(offsets),
+            view(indices), std::span(values.data(), values.size()));
+        return PythonCostKernel(std::move(kernel), rows, cols);
+      },
+      "rows"_a, "cols"_a, "offsets"_a.noconvert(), "indices"_a.noconvert(),
+      "values"_a.noconvert(), nb::keep_alive<0, 3>(), nb::keep_alive<0, 4>(),
+      nb::keep_alive<0, 5>());
 
   m.def("build_cost_kernel", &_buildCostKernel, "source_coords"_a,
         "target_coords"_a, "metric"_a = "euclidean",
@@ -417,6 +453,8 @@ NB_MODULE(_fastest_ot, m) {
       .def("potentials", &PythonSolver::potentials,
            "Get node potentials (allocates new array, may fail for large "
            "problems)")
+      .def("pivot_count", &PythonSolver::pivotCount,
+           "Successful pivots since construction, including warm start.")
       .def("objective_value", &PythonSolver::objectiveValue,
            nb::call_guard<nb::gil_scoped_release>(),
            "Get optimal objective value")

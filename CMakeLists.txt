@@ -120,7 +120,7 @@ add_custom_target(generate_test_data
 add_executable(fastestOT_test
     tests/network_simplex_test.cpp
     tests/basis_tree_test.cpp
-    tests/cost_provider_test.cpp
+    tests/cost_kernel_test.cpp
     tests/dense_bipartite_layout_test.cpp
     tests/dense_network_simplex_test.cpp
     tests/entering_arc_search_test.cpp
