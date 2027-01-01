@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <array>
-#include <cmath>
 #include <stdexcept>
 
 #include "fastest_ot/costs.h"
@@ -11,8 +10,8 @@
 namespace fastest_ot {
 namespace {
 
-TEST(CostKernelTest, CsrBlocksBorrowStoredCostsAndSlicesUsePhysicalColumns) {
-  // Given native 32-bit columns and 64-bit row offsets
+TEST(CostKernelTest, CsrBlocksReadOnlyStoredEntries) {
+  // Given row 1 stores a free route to column 2 and a cost of 7 to column 9
   const std::array<int64_t, 3> offsets{0, 1, 3};
   const std::array<int32_t, 3> columns{0, 2, 9};
   const std::array<double, 3> values{1, 0, 7};
@@ -20,17 +19,19 @@ TEST(CostKernelTest, CsrBlocksBorrowStoredCostsAndSlicesUsePhysicalColumns) {
                          std::span<const int64_t>(offsets),
                          std::span<const int32_t>(columns), values);
 
-  // When reading the second stored route and its surrounding dense slice
-  const auto* block = costs.blockCosts(1, 1, 1, nullptr);
-  std::array<double, 8> out;
-  costs.computeRowSlice(1, 2, 8, out.data());
+  // When reading both stored costs in row 1 and then just the second one
+  const auto* row = costs.blockCosts(1, 0, 2, nullptr);
+  const auto* second = costs.blockCosts(1, 1, 1, nullptr);
 
-  // Then pricing reads original storage and the full slice preserves holes
-  EXPECT_EQ(block, values.data() + 2);
+  // Then both pointers refer directly to the original CSR values.
+  EXPECT_EQ(row, values.data() + 1);
+  EXPECT_EQ(second, values.data() + 2);
   EXPECT_EQ(costs.rowColumns(1)[1], 9);
-  EXPECT_EQ(out.front(), 0);
-  EXPECT_TRUE(std::isinf(out[1]));
-  EXPECT_EQ(out.back(), 7);
+
+  // A dense request must fail before writing to the caller's buffer.
+  std::array<double, 8> out{};
+  EXPECT_THROW(costs.computeRowSlice(1, 2, 8, out.data()), std::logic_error);
+  EXPECT_EQ(out, (std::array<double, 8>{}));
 }
 
 TEST(CostKernelTest, MatrixSlicesBorrowStorageWithoutCopying) {

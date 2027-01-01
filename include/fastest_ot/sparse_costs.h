@@ -112,16 +112,11 @@ class SparseCostKernel final : public CostKernel {
     return costs_[k];
   }
 
-  // Preserve the full-slice contract for callers without an eligibility mask.
-  void computeRowSlice(uint64_t row, uint64_t first, uint64_t count,
-                       double* out) const override {
-    std::fill_n(out, count, std::numeric_limits<double>::infinity());
-    const auto end = first + count;
-    for (auto k = _lowerBound(row, first);
-         k < offsets_[row + 1] && static_cast<uint64_t>(columns_[k]) < end;
-         ++k) {
-      out[columns_[k] - first] = costs_[k];
-    }
+  // A dense target range would require expanding missing routes.
+  void computeRowSlice(uint64_t, uint64_t, uint64_t, double*) const override {
+    throw std::logic_error(
+        "CSR does not support dense row slices. Use blockCosts() and "
+        "rowColumns().");
   }
 
  private:

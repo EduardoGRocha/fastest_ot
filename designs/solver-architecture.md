@@ -28,9 +28,12 @@ and result access.
   Raw cost preparation depends on the cost inputs alone. Scanning requires
   stable potentials and basis membership. Workers reuse their result storage.
 
-Pricing uses SIMD reduced-cost scans over row-bounded blocks. The scan cursor
-carries forward between searches, and a persistent worker pool runs pricing
-and potential updates.
+Pricing uses one SIMD scan loop for dense, lazy and CSR costs. Each block
+covers part or all of one source row. Workers finish a batch of blocks before
+checking the arc budget, so a long CSR row can be shared across workers.
+Dense pricing checks for an improving arc after every block. The next search
+starts at the first unvisited block, wrapping at the end of the scan. The
+persistent worker pool also runs potential updates.
 
 ## Input and ownership contracts
 
